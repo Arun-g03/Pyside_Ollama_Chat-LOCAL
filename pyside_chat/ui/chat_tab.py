@@ -1620,13 +1620,13 @@ class ChatTab(QWidget):
     def speak_ai_response(self, text: str):
         """Trigger TTS for AI response"""
         if self.voice_mode and self.voice_settings.get("auto_speak", True):
-            from pyside_chat.utils.message_formatter import MessageFormatter
+            from pyside_chat.ui.styles.message_formatter import MessageFormatter
             plain_text = MessageFormatter.to_plain_text(text)
             logger.debug(f"Speaking AI response (plain): {plain_text[:50]}...")
             self.voice_service.speak_text(plain_text)
         elif self.voice_settings.get("auto_speak", True):
             # Also speak in chat mode if auto_speak is enabled
-            from pyside_chat.utils.message_formatter import MessageFormatter
+            from pyside_chat.ui.styles.message_formatter import MessageFormatter
             plain_text = MessageFormatter.to_plain_text(text)
             logger.debug(f"Speaking AI response in chat mode: {plain_text[:50]}...")
             self.voice_service.speak_text(plain_text)
