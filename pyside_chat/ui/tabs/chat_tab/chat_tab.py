@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from pyside_chat.ui.widgets.chat_navigation import ChatNavigationWidget
 from pyside_chat.ui.dialogs.voice_settings_dialog import VoiceSettingsDialog
-from pyside_chat.core.models.conversation_metadata import ConversationManager
+from pyside_chat.core.models.conversation_metadata import ConversationManager, ConversationMetadata
 from pyside_chat.features.ollama.ollama_service import OllamaService
 from pyside_chat.core.logging.logger import CustomLogger
 
@@ -861,14 +861,46 @@ class ChatTab(QWidget):
             # Clear current chat
             self.clear_chat()
             
+            # Handle both old format (just conversation list) and new format (with metadata)
+            if isinstance(data, list):
+                # Old format - just conversation array
+                conversation = data
+                metadata = None
+            else:
+                # New format - with metadata
+                conversation = data.get("conversation", [])
+                metadata_dict = data.get("metadata", {})
+                metadata = ConversationMetadata.from_dict(metadata_dict) if metadata_dict else None
+            
             # Load messages
             streaming_handler = self.chat_display.get_streaming_handler()
             if streaming_handler:
-                for message in data:
-                    sender = message.get('sender', 'Unknown')
-                    content = message.get('content', '')
-                    is_code = message.get('is_code', False)
-                    tag = message.get('tag', 'user' if sender == 'You' else 'ai')
+                for message in conversation:
+                    # Handle both old format (with sender/content) and new format (with role/content)
+                    if 'sender' in message:
+                        # Old format
+                        sender = message.get('sender', 'Unknown')
+                        content = message.get('content', '')
+                        is_code = message.get('is_code', False)
+                        tag = message.get('tag', 'user' if sender == 'You' else 'ai')
+                    else:
+                        # New format - convert role to sender and tag
+                        role = message.get('role', 'user')
+                        content = message.get('content', '')
+                        is_code = message.get('is_code', False)
+                        
+                        if role == 'user':
+                            sender = 'You'
+                            tag = 'user'
+                        elif role == 'assistant':
+                            sender = 'AI'
+                            tag = 'ai'
+                        elif role == 'system':
+                            sender = 'System'
+                            tag = 'system'
+                        else:
+                            sender = role.title()
+                            tag = 'user'
                     
                     streaming_handler.append_message(sender, content, is_code, tag)
             
@@ -877,24 +909,17 @@ class ChatTab(QWidget):
             self.set_current_conversation_file(filepath)
             
             # Load metadata if available
-            try:
-                from pyside_chat.core.models.conversation_metadata import ConversationMetadata
-                metadata = ConversationMetadata.from_file(filepath)
-                
-                # Restore settings from metadata
-                if metadata.temperature is not None:
-                    self.temperature = metadata.temperature
-                    input_components = self.input_controls.get_ui_components()
-                    input_components['temperature_slider'].setValue(int(metadata.temperature * 100))
-                
-                if metadata.model and metadata.model in [self.input_controls.model_combo.itemText(i) for i in range(self.input_controls.model_combo.count())]:
-                    self.input_controls.model_combo.setCurrentText(metadata.model)
-                
-                if metadata.personality and metadata.personality in [self.input_controls.personality_combo.itemText(i) for i in range(self.input_controls.personality_combo.count())]:
-                    self.input_controls.personality_combo.setCurrentText(metadata.personality)
-                
-            except Exception as e:
-                logger.warning(f"Could not load conversation metadata: {e}")
+            if metadata:
+                try:
+                    # Restore settings from metadata
+                    if metadata.model and metadata.model in [self.input_controls.model_combo.itemText(i) for i in range(self.input_controls.model_combo.count())]:
+                        self.input_controls.model_combo.setCurrentText(metadata.model)
+                    
+                    if metadata.personality and metadata.personality in [self.input_controls.personality_combo.itemText(i) for i in range(self.input_controls.personality_combo.count())]:
+                        self.input_controls.personality_combo.setCurrentText(metadata.personality)
+                    
+                except Exception as e:
+                    logger.warning(f"Could not load conversation metadata: {e}")
                 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load conversation: {str(e)}")
