@@ -29,7 +29,12 @@ logger = CustomLogger.get_logger(__name__)
 
 
 class VoiceService(QObject):
-    """Main voice service that orchestrates STT and TTS functionality"""
+    """Main voice service that orchestrates STT and TTS functionality
+    
+    Signals:
+        transcribing_started: Emitted before starting STT (speech-to-text)
+        synthesizing_started: Emitted before starting TTS (text-to-speech)
+    """
     
     # Signals
     voice_input_received = Signal(str)  # Emitted when voice is converted to text
@@ -43,6 +48,8 @@ class VoiceService(QObject):
     voice_processing_started = Signal() # Emitted when voice processing starts
     voice_processing_finished = Signal() # Emitted when voice processing finishes
     audio_level_changed = Signal(float) # Emitted when audio level changes (for EQ visualization)
+    transcribing_started = Signal()     # Emitted before starting STT
+    synthesizing_started = Signal()     # Emitted before starting TTS
     
     def __init__(self, response_queue=None):
         super().__init__()
@@ -222,6 +229,7 @@ class VoiceService(QObject):
                 
                 if self.stt_service:
                     try:
+                        self.transcribing_started.emit()  # <--- Add this line
                         self.stt_service.convert_audio_to_text(audio_file)
                     except Exception as e:
                         LoggingHelpers.log_exception_with_context("stt_service.convert_audio_to_text", e, {"audio_file": audio_file})
@@ -354,7 +362,7 @@ class VoiceService(QObject):
         
         try:
             self.is_playing_tts = True
-            
+            self.synthesizing_started.emit()  # <--- Add this line
             # Check if streaming is enabled in settings
             streaming_enabled = getattr(self, 'voice_settings', {}).get('tts_streaming', True)
             

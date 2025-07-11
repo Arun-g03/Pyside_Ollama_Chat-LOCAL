@@ -72,10 +72,17 @@ class BarEQWidget(QWidget):
         Args:
             values: List of float values representing target bar heights (0.0 to 1.0)
         """
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.debug(f"[EQ DEBUG] set_eq_bars called with {len(values) if values else 0} values")
+        if values:
+            logger.debug(f"[EQ DEBUG] First few values: {values[:5] if len(values) >= 5 else values}")
+        
         if not values:
             # Handle empty input
             self._target_values = [self.DEFAULT_IDLE_VALUE] * self.num_bars
             self._is_idle = True
+            logger.debug("[EQ DEBUG] No values provided, set to idle state")
             return
             
         # Ensure values are in valid range [0.1, 1.0]
@@ -94,12 +101,16 @@ class BarEQWidget(QWidget):
             if len(validated_values) > self.num_bars:
                 # Truncate to fit
                 validated_values = validated_values[:self.num_bars]
+                logger.debug(f"[EQ DEBUG] Truncated values to {self.num_bars} bars")
             else:
                 # Pad with default values
                 validated_values.extend([self.DEFAULT_IDLE_VALUE] * (self.num_bars - len(validated_values)))
+                logger.debug(f"[EQ DEBUG] Padded values to {self.num_bars} bars")
         
         self._target_values = validated_values
         self._is_idle = False
+        logger.debug(f"[EQ DEBUG] Updated target values, is_idle: {self._is_idle}")
+        logger.debug(f"[EQ DEBUG] Target values: {[f'{v:.3f}' for v in self._target_values[:5]]}...")
 
     def set_idle(self):
         """Reset all bars to their idle state."""

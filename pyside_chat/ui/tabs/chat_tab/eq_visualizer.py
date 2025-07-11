@@ -242,7 +242,7 @@ class EQVisualizer(QObject):
     
     def update_eq_visualizer(self, audio_level: float, tts_playing: bool = False):
         """Update the EQ visualizer with audio level data."""
-        logger.debug(f"[EQ DEBUG] update_eq_visualizer called with audio_level: {audio_level:.4f}")
+        logger.debug(f"[EQ DEBUG] update_eq_visualizer called with audio_level: {audio_level:.4f}, tts_playing: {tts_playing}")
         logger.debug(f"[EQ DEBUG] current_eq_widget exists: {self.current_eq_widget is not None}")
         logger.debug(f"[EQ DEBUG] current_eq_widget type: {type(self.current_eq_widget)}")
         
@@ -265,7 +265,7 @@ class EQVisualizer(QObject):
             
             # Generate frequency-based bar values for 24 bars (matching BarEQWidget default)
             bar_values = []
-            num_bars = 24  # Match BarEQWidget.DEFAULT_NUM_BARS
+            num_bars = 24
             
             # Define frequency bands for 24 bars (20Hz to 20kHz)
             # Each bar represents a specific frequency range

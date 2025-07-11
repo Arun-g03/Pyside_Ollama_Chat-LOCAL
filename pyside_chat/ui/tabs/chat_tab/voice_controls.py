@@ -158,24 +158,7 @@ class VoiceControls(QObject):
             }
         """)
         
-        self.audio_level_meter = QProgressBar()
-        self.audio_level_meter.setRange(0, 100)
-        self.audio_level_meter.setValue(0)
-        self.audio_level_meter.setStyleSheet("""
-            QProgressBar {
-                border: 1px solid #555;
-                border-radius: 3px;
-                text-align: center;
-                background-color: #1e1e1e;
-            }
-            QProgressBar::chunk {
-                background-color: #00ff00;
-                border-radius: 2px;
-            }
-        """)
-        
         audio_level_layout.addWidget(self.audio_level_label)
-        audio_level_layout.addWidget(self.audio_level_meter)
         
         # Initially hide voice-related widgets
         self.voice_button.hide()
@@ -278,15 +261,41 @@ class VoiceControls(QObject):
         # Connect voice button
         self.voice_button.clicked.connect(self.toggle_voice_mode)
         
+    def set_voice_status(self, state: str, extra: Optional[str] = None):
+        """Update the audio level label and tooltip to reflect the current voice state."""
+        status_map = {
+            'initializing': ("🎤 Initializing...", "Voice system is starting up"),
+            'ready': ("🎤 Ready", "Voice system is ready"),
+            'listening': ("👂 Listening...", "Listening for your voice input"),
+            'recording': ("🔴 Recording...", "Recording your voice"),
+            'processing': ("⚙️ Processing...", "Processing your voice input"),
+            'transcribing': ("📝 Transcribing...", "Converting speech to text"),
+            'synthesizing': ("🗣️ Synthesizing...", "Generating speech output"),
+            'error': ("❌ Error", "A voice system error occurred"),
+        }
+        label, tooltip = status_map.get(state.lower(), ("", ""))
+        if extra:
+            label = f"{label} {extra}"
+        self.audio_level_label.setText(label)
+        self.audio_level_label.setToolTip(tooltip)
+
     def toggle_voice_mode(self):
         """Toggle voice mode on/off"""
+        # If not initialized, lock button and show initializing label
+        if not self.voice_service_initialized:
+            self.voice_button.setEnabled(False)
+            self.set_voice_status('initializing')
+            self.audio_level_widget.setVisible(True)
+            QTimer.singleShot(100, self._async_initialize_voice_service)
+            return
+
         voice_service = self.get_voice_service()
         if not voice_service:
             logger.error("Voice service not available")
+            self.set_voice_status('error')
             return
         
         if not self.voice_mode:
-            # Start voice mode
             self.voice_mode = True
             self.voice_button.setText("🎤 Stop Voice")
             self.voice_button.setStyleSheet("""
@@ -307,31 +316,25 @@ class VoiceControls(QObject):
                     background-color: #bd2130;
                 }
             """)
-            
-            # Start continuous voice mode
+            self.set_voice_status('ready')
             self._start_continuous_voice_mode()
-            
             logger.debug("Voice mode started")
         else:
-            # Stop voice mode
             self.voice_mode = False
             self._reset_voice_button()
-            
-            # Stop any ongoing voice processes
+            self.set_voice_status('ready')
             try:
                 voice_service = self.get_voice_service()
-                # Disable continuous voice mode first
                 voice_service.set_continuous_voice_mode(False)
-                
                 if voice_service.is_recording:
                     voice_service.stop_voice_input()
                 if voice_service.is_playing_tts:
                     voice_service.stop_tts()
             except Exception as e:
                 logger.error(f"Error stopping voice processes: {e}")
-            
+                self.set_voice_status('error')
             logger.debug("Voice mode stopped")
-    
+
     def _start_continuous_voice_mode(self):
         """Start continuous voice mode cycle"""
         if not self.voice_mode:
@@ -475,6 +478,7 @@ class VoiceControls(QObject):
     def on_tts_started(self):
         """Handle TTS started"""
         logger.debug("TTS started")
+        self.set_voice_status('synthesizing')
         self.tts_started.emit()
     
     def on_tts_finished(self):
@@ -511,26 +515,17 @@ class VoiceControls(QObject):
     
     def _handle_recording_started_safe(self):
         """Handle recording started safely in the main thread"""
-        # Show audio level meter
+        # Show audio level label
         self.audio_level_widget.setVisible(True)
-        
-        # Show different message for continuous mode
         voice_service = self.get_voice_service()
         if voice_service and voice_service.is_continuous_voice_mode():
-            self.audio_level_label.setText("🎤 Continuous Recording...")
-            self.audio_level_label.setToolTip("Continuous voice mode - recording will restart automatically")
+            self.set_voice_status('recording', extra='(continuous)')
         else:
-            self.audio_level_label.setText("🎤 Recording...")
-            silence_duration = voice_service.get_silence_duration() if voice_service else 3.0
-            self.audio_level_label.setToolTip(f"Silence timeout: {silence_duration:.1f}s")
-        
-        self.audio_level_meter.setValue(0)
-        
-        # Record start time
+            self.set_voice_status('recording')
+        # No progress bar to reset
         self.recording_start_time = time.time()
-        
         self.recording_started.emit()
-    
+
     def on_recording_stopped(self):
         """Handle recording stopped"""
         logger.debug("Voice recording stopped")
@@ -540,17 +535,12 @@ class VoiceControls(QObject):
     
     def _handle_recording_stopped_safe(self):
         """Handle recording stopped safely in the main thread"""
-        # Only hide audio level meter if not in continuous mode
         voice_service = self.get_voice_service()
         if voice_service and not voice_service.is_continuous_voice_mode():
-            self.audio_level_widget.setVisible(False)
-            self.audio_level_label.setText("🎤 Ready")
-            self.audio_level_meter.setValue(0)
+            self.audio_level_widget.setVisible(True)
+            self.set_voice_status('ready')
         else:
-            # Keep audio level widget visible for continuous mode
-            self.audio_level_label.setText("🎤 Processing...")
-            self.audio_level_meter.setValue(0)
-        
+            self.set_voice_status('processing')
         self.recording_stopped.emit()
     
     def on_recording_error(self, error: str):
@@ -581,12 +571,14 @@ class VoiceControls(QObject):
         logger.debug("Voice processing started")
         # Keep button as "Stop Voice" during processing
         self.voice_button.setToolTip("Processing voice input...")
+        self.set_voice_status('processing')
         self.voice_processing_started.emit()
     
     def on_voice_processing_finished(self):
         """Handle voice processing finished"""
         logger.debug("Voice processing finished")
         # Button will be reset to "Start Voice" when voice input is received or error occurs
+        self.set_voice_status('ready')
         self.voice_processing_finished.emit()
     
     def on_audio_level_changed(self, audio_level: float):
@@ -603,58 +595,21 @@ class VoiceControls(QObject):
         """Update audio level UI safely in the main thread"""
         try:
             voice_service = self.get_voice_service()
-            
-            # Check if recording service is available
+            # Only update the label, not a progress bar
             if not voice_service or not hasattr(voice_service, 'recording_service') or not voice_service.recording_service:
-                # Fallback for process manager mode
-                self.audio_level_label.setText("🎤 Recording...")
-                self.audio_level_meter.setValue(int(audio_level * 100))
-                logger.debug(f"[EQ DEBUG] Using fallback audio level meter update")
+                self.set_voice_status('recording')
                 return
-            
-            # Convert to dB
             db_level = voice_service.recording_service.audio_level_to_db(audio_level)
-            
-            # Update meter (0-100 range)
-            meter_value = min(100, max(0, int((db_level + 60) * 1.67)))  # Convert -60dB to 0dB range to 0-100
-            self.audio_level_meter.setValue(meter_value)
-            
-            # Update label with dB level
             if audio_level > voice_service.get_silence_threshold():
                 if voice_service.is_continuous_voice_mode():
-                    self.audio_level_label.setText(f"🎤 Recording... {db_level:.1f} dB")
+                    self.set_voice_status('recording', extra=f'{db_level:.1f} dB')
                 else:
-                    self.audio_level_label.setText(f"🎤 Recording... {db_level:.1f} dB")
-                self.audio_level_label.setStyleSheet("""
-                    QLabel {
-                        color: #00ff00;
-                        font-family: 'Segoe UI', Arial, sans-serif;
-                        font-size: 14px;
-                        font-weight: bold;
-                        padding: 5px;
-                        background-color: #2d2d2d;
-                        border: 1px solid #00ff00;
-                        border-radius: 5px;
-                    }
-                """)
+                    self.set_voice_status('recording', extra=f'{db_level:.1f} dB')
             else:
                 if voice_service.is_continuous_voice_mode():
-                    self.audio_level_label.setText(f"🎤 Listening... {db_level:.1f} dB")
+                    self.set_voice_status('listening', extra=f'{db_level:.1f} dB')
                 else:
-                    self.audio_level_label.setText(f"🎤 Listening... {db_level:.1f} dB")
-                self.audio_level_label.setStyleSheet("""
-                    QLabel {
-                        color: #ffff00;
-                        font-family: 'Segoe UI', Arial, sans-serif;
-                        font-size: 14px;
-                        font-weight: bold;
-                        padding: 5px;
-                        background-color: #2d2d2d;
-                        border: 1px solid #ffff00;
-                        border-radius: 5px;
-                    }
-                """)
-                
+                    self.set_voice_status('listening', extra=f'{db_level:.1f} dB')
         except Exception as e:
             logger.error(f"[EQ DEBUG] Error updating audio level: {e}")
             import traceback
@@ -768,10 +723,19 @@ class VoiceControls(QObject):
                 self.voice_service.voice_processing_started.connect(self.on_voice_processing_started)
                 self.voice_service.voice_processing_finished.connect(self.on_voice_processing_finished)
                 self.voice_service.audio_level_changed.connect(self.on_audio_level_changed)
+                # Connect new state signals
+                self.voice_service.transcribing_started.connect(self.on_transcribing_started)
+                self.voice_service.synthesizing_started.connect(self.on_synthesizing_started)
                 logger.info("Voice service connections established")
         except Exception as e:
             logger.error(f"Error setting up voice connections: {e}")
-    
+
+    def on_transcribing_started(self):
+        self.set_voice_status('transcribing')
+
+    def on_synthesizing_started(self):
+        self.set_voice_status('synthesizing')
+
     def get_ui_components(self) -> dict:
         """Get UI components for integration with parent"""
         return {
@@ -779,3 +743,11 @@ class VoiceControls(QObject):
             'voice_settings_button': self.voice_settings_button,
             'audio_level_widget': self.audio_level_widget
         } 
+
+    def _async_initialize_voice_service(self):
+        """Async initialization for voice service, unlock button and update label when done"""
+        self._initialize_voice_service()
+        # When done, enable button and update label
+        self.voice_button.setEnabled(True)
+        self.set_voice_status('ready')
+        self.audio_level_widget.setVisible(True) 

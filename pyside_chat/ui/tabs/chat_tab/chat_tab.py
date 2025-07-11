@@ -543,7 +543,9 @@ class ChatTab(QWidget):
             logger.debug(f"[EQ DEBUG] Calling update_eq_visualizer")
             if self.voice_controls_initialized and self.voice_controls:
                 tts_playing = self.voice_controls.is_tts_playing()
+                logger.debug(f"[EQ DEBUG] tts_playing: {tts_playing}")
                 self.eq_visualizer.update_eq_visualizer(audio_level, tts_playing)
+                logger.debug(f"[EQ DEBUG] update_eq_visualizer called successfully")
         else:
             logger.debug(f"[EQ DEBUG] Skipping EQ update - voice_mode: {self.voice_mode}, eq_mode: {self.eq_visualizer.get_eq_mode()}")
         
