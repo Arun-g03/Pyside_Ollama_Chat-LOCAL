@@ -8,14 +8,8 @@ Memory Service - Handles LLM memory management across conversations
 """
 
 
-# Import semantic search services
-try:
-    import sentence_transformers
-    from pyside_chat.features.memory.semantic_search import SemanticSearchService
-    SENTENCE_TRANSFORMERS_AVAILABLE = True
-except ImportError:
-    from pyside_chat.features.memory.semantic_search_fallback import SemanticSearchFallback as SemanticSearchService
-    SENTENCE_TRANSFORMERS_AVAILABLE = False
+# Semantic search is imported lazily in _ensure_semantic_search()
+# so startup does not pull in sentence_transformers / embedding models.
 
 logger = CustomLogger.get_logger(__name__)
 
@@ -484,20 +478,9 @@ class MemoryService(QObject):
             self.stm_service = ShortTermMemoryService(max_context_messages)
             self.ltm_service = LongTermMemoryService()
 
-            # Initialize semantic search service
-            try:
-                if SENTENCE_TRANSFORMERS_AVAILABLE:
-                    self.semantic_search = SemanticSearchService()
-                    LoggingHelpers.log_service_initialization(
-                        "SemanticSearchService (with embeddings)", True)
-                else:
-                    self.semantic_search = SemanticSearchService()  # This is the fallback service
-                    LoggingHelpers.log_service_initialization(
-                        "SemanticSearchService (fallback mode)", True)
-            except Exception as e:
-                LoggingHelpers.log_service_initialization(
-                    "SemanticSearchService", False, e)
-                self.semantic_search = None
+            # Semantic search / embeddings — deferred until first search/add
+            self.semantic_search = None
+            self._semantic_search_init_attempted = False
 
             # Load existing memory
             self._load_memory()
@@ -524,10 +507,35 @@ class MemoryService(QObject):
         except Exception as e:
             LoggingHelpers.log_exception_with_context("_save_memory", e, {})
 
+    def _ensure_semantic_search(self):
+        """Lazy-create semantic search (loads embedding model on first use)."""
+        if self.semantic_search is not None or self._semantic_search_init_attempted:
+            return self.semantic_search
+
+        self._semantic_search_init_attempted = True
+        try:
+            try:
+                from pyside_chat.features.memory.semantic_search import SemanticSearchService
+                self.semantic_search = SemanticSearchService()
+                LoggingHelpers.log_service_initialization(
+                    "SemanticSearchService (with embeddings, lazy)", True)
+            except ImportError:
+                from pyside_chat.features.memory.semantic_search_fallback import (
+                    SemanticSearchFallback as SemanticSearchService,
+                )
+                self.semantic_search = SemanticSearchService()
+                LoggingHelpers.log_service_initialization(
+                    "SemanticSearchService (fallback mode, lazy)", True)
+        except Exception as e:
+            LoggingHelpers.log_service_initialization(
+                "SemanticSearchService", False, e)
+            self.semantic_search = None
+        return self.semantic_search
+
     def _on_embeddings_updated(self):
         """Handle embeddings update"""
         try:
-            if self.semantic_search:
+            if self._ensure_semantic_search():
                 self.semantic_search.update_embeddings()
         except Exception as e:
             LoggingHelpers.log_exception_with_context(
@@ -559,7 +567,7 @@ class MemoryService(QObject):
                 "timestamp": entry.timestamp
             })
 
-            # Add to semantic search service if available
+            # Add to semantic index only if already loaded (do not force model load here)
             if self.semantic_search:
                 try:
                     self.semantic_search.add_memory(
@@ -630,8 +638,8 @@ class MemoryService(QObject):
                 # Update access stats
                 self.ltm_service.update_access_stats(entry)
 
-            # Use semantic search if available
-            if use_semantic and self.semantic_search:
+            # Use semantic search if available (lazy-init)
+            if use_semantic and self._ensure_semantic_search():
                 try:
                     semantic_results = self.semantic_search.search_semantic(
                         query, max_results=limit//2)

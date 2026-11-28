@@ -86,13 +86,16 @@ class OllamaChat(QMainWindow):
     def _setup_ui(self):
         """Setup the UI components"""
         try:
-            # Setup UI with services
+            # Setup UI with services (chat eager; other tabs lazy)
             self.ui_manager.setup_ui(
                 conversation_manager=self.service_manager.get_conversation_manager(),
                 summarization_service=self.service_manager.get_summarization_service(),
                 memory_enabled=self.service_manager.is_memory_enabled(),
-                memory_service=self.service_manager.get_memory_service()
+                memory_service=self.service_manager.get_memory_service(),
+                personality_service=self.service_manager.get_personality_service(),
             )
+            self.ui_manager.set_tab_created_callback(
+                self.event_handler.on_lazy_tab_created)
 
             # Setup menu bar
             self.ui_manager.setup_menu_bar()

@@ -35,6 +35,8 @@ class StreamingWorker(QObject):
     finished = Signal()  # Emitted when task completes
     error = Signal(str)  # Emitted when error occurs
     status_changed = Signal(str)  # Emitted for status changes
+    # ToolPermissionRequest object — UI must resolve on main thread
+    tool_permission_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -114,10 +116,16 @@ class StreamingWorker(QObject):
         """Check if the worker is currently running."""
         return self._running
 
+    @Slot()
     def start_streaming(self):
-        """Start the streaming operation."""
+        """Start the streaming operation (must run on this worker's QThread)."""
         try:
             self._log_thread_info("starting streaming")
+            app = QCoreApplication.instance()
+            if app and QThread.currentThread() == app.thread():
+                logger.warning(
+                    "[ID:TH007B] start_streaming running on UI thread — "
+                    "work should be QueuedConnection onto the worker QThread")
 
             # Log configuration state before starting
             if 'streaming_message_id' in self._configuration:
@@ -139,6 +147,7 @@ class StreamingWorker(QObject):
             logger.error(f"[ID:TH007] Error starting streaming: {e}")
             self.error.emit(f"Failed to start streaming: {str(e)}")
 
+    @Slot()
     def stop(self):
         """Stop the streaming operation."""
         try:
@@ -207,12 +216,13 @@ class ChatStreamingWorker(StreamingWorker):
                 f"[ID:TH010] Error configuring chat streaming worker: {e}")
 
     def _stream_operation(self):
-        """Stream chat responses from Ollama."""
+        """Stream chat responses from Ollama, with optional filesystem tool rounds."""
         try:
             self._log_thread_info("starting chat streaming")
 
             # Get configuration
-            context_messages = self._configuration.get('context_messages', [])
+            context_messages = list(
+                self._configuration.get('context_messages', []))
             model = self._configuration.get('model', 'llama2')
             temperature = self._configuration.get('temperature', 0.7)
             config_manager = self._configuration.get('config_manager')
@@ -221,104 +231,173 @@ class ChatStreamingWorker(StreamingWorker):
                 raise ValueError(
                     "Configuration manager is required for chat streaming")
 
-            # Prepare request data
-            request_data = {
-                "model": model,
-                "messages": context_messages,
-                "stream": True,
-                "options": {
-                    "temperature": temperature,
-                    "num_predict": config_manager.get_max_tokens(),
-                    "top_p": config_manager.get_top_p(),
-                    "frequency_penalty": config_manager.get_frequency_penalty(),
-                    "presence_penalty": config_manager.get_presence_penalty()
-                }
-            }
-
-            # Get Ollama URL
             ollama_url = config_manager.get_ollama_url()
             stream_url = f"{ollama_url}/api/chat"
+            streaming_message_id = self._configuration.get(
+                'streaming_message_id', "msg_id_placeholder")
+
+            tools_enabled = bool(
+                config_manager.get("filesystem_tools.enabled", True))
+            max_tool_rounds = int(
+                config_manager.get("filesystem_tools.max_rounds", 16))
+            tools = None
+            tool_service = None
+            if tools_enabled:
+                try:
+                    from pyside_chat.features.tools.filesystem_tools import (
+                        get_filesystem_tool_definitions,
+                        build_filesystem_tool_service_from_config,
+                    )
+                    from pyside_chat.features.tools.permission import ToolPermissionRequest
+
+                    def _ask_tool_permission(tool_name, path, suggested_root):
+                        """Ask UI for access from the worker thread (non-blocking for UI)."""
+                        request = ToolPermissionRequest(
+                            tool_name=tool_name,
+                            path=path,
+                            suggested_root=suggested_root,
+                        )
+                        self.progress_updated.emit(
+                            f"Waiting for permission: {tool_name} → {path}")
+                        # Queued to UI thread; worker waits on the Event
+                        self.tool_permission_requested.emit(request)
+                        request.wait(timeout=120.0)
+                        return request
+
+                    tools = get_filesystem_tool_definitions()
+                    tool_service = build_filesystem_tool_service_from_config(
+                        config_manager,
+                        permission_callback=_ask_tool_permission,
+                    )
+                    logger.info(
+                        f"[ID:TH011A] Filesystem tools enabled ({len(tools)} tools, max_rounds={max_tool_rounds})",
+                        print_to_terminal=True,
+                    )
+                except Exception as tool_init_err:
+                    logger.error(
+                        f"[ID:TH011B] Failed to init filesystem tools, continuing without: {tool_init_err}")
+                    tools = None
+                    tool_service = None
+
+            options = {
+                "temperature": temperature,
+                "num_predict": config_manager.get_max_tokens(),
+                "top_p": config_manager.get_top_p(),
+                "frequency_penalty": config_manager.get_frequency_penalty(),
+                "presence_penalty": config_manager.get_presence_penalty(),
+            }
 
             logger.debug(
                 f"[ID:TH011] Starting chat streaming to: {stream_url}")
             self.progress_updated.emit("Starting chat streaming...")
 
-            # Make streaming request
-            response = requests.post(
-                stream_url,
-                json=request_data,
-                stream=True,
-                timeout=120
-            )
-
-            if response.status_code != 200:
-                error_msg = f"Ollama API error: {response.status_code} - {response.text}"
-                logger.error(f"[ID:TH012] {error_msg}")
-                self.error.emit(error_msg)
-                return
-
-            # Process streaming response
-            chunk_count = 0
-            streaming_message_id = self._configuration.get(
-                'streaming_message_id', "msg_id_placeholder")
-            logger.debug(
-                f"[WORKER_DEBUG] Using streaming_message_id: {streaming_message_id}")
-
-            # Log whether we're using a real ID or placeholder
             if streaming_message_id == "msg_id_placeholder":
                 logger.warning(
-                    f"[WORKER_DEBUG] Using placeholder streaming_message_id - this indicates a configuration issue!")
-                logger.debug(
-                    f"[WORKER_DEBUG] Available configuration keys: {list(self._configuration.keys())}")
+                    "[WORKER_DEBUG] Using placeholder streaming_message_id - this indicates a configuration issue!")
             else:
                 logger.debug(
                     f"[WORKER_DEBUG] Using real streaming_message_id: {streaming_message_id}")
 
-            for line in response.iter_lines():
+            messages = list(context_messages)
+            if tools:
+                tools_hint = (
+                    "You have filesystem tools for gathering local context: "
+                    "list_directory, search_files, and read_file.\n"
+                    "Investigation rules:\n"
+                    "- Prefer tools over guessing from directory or file names.\n"
+                    "- After listing, search for and read overview docs "
+                    "(README*, *OVERVIEW*, *ARCHITECTURE*, setup/guides) "
+                    "before summarizing what a project or platform is about.\n"
+                    "- Do not give a final answer until you have text from files, "
+                    "not only folder names.\n"
+                    "- Use multiple tool rounds; stop only when you can cite "
+                    "what you read.\n"
+                    "- On follow-ups about the same path, use tools again if "
+                    "prior context was only a listing.\n"
+                    "You may request paths outside the default project folder; "
+                    "the user will see an in-chat allow/deny prompt and can approve access."
+                )
+                if messages and messages[0].get("role") == "system":
+                    messages[0] = {
+                        **messages[0],
+                        "content": (messages[0].get("content") or "") + "\n\n" + tools_hint,
+                    }
+                else:
+                    messages.insert(0, {"role": "system", "content": tools_hint})
+
+            chunk_count = 0
+            rounds = max_tool_rounds if tools else 1
+            used_list_or_search = False
+            read_file_succeeded = False
+            evidence_nudge_sent = False
+
+            for round_idx in range(rounds):
                 if self._should_stop:
                     logger.debug("[ID:TH013] Chat streaming stopped by user")
                     break
 
-                if line:
+                if tools:
+                    self.progress_updated.emit(
+                        f"Investigating… round {round_idx + 1}/{rounds}")
+
+                request_data = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": True,
+                    "options": options,
+                }
+                if tools:
+                    request_data["tools"] = tools
+
+                response = requests.post(
+                    stream_url,
+                    json=request_data,
+                    stream=True,
+                    timeout=120,
+                )
+
+                if response.status_code != 200:
+                    error_msg = (
+                        f"Ollama API error: {response.status_code} - {response.text}"
+                    )
+                    logger.error(f"[ID:TH012] {error_msg}")
+                    self.error.emit(error_msg)
+                    return
+
+                accumulated_content = ""
+                tool_calls = None
+                pending_chunks = []
+
+                for line in response.iter_lines():
+                    if self._should_stop:
+                        logger.debug(
+                            "[ID:TH013] Chat streaming stopped by user")
+                        break
+
+                    if not line:
+                        continue
+
                     try:
-                        # Parse JSON response
-                        data = json.loads(line.decode('utf-8'))
+                        data = json.loads(line.decode("utf-8"))
+                        message = data.get("message") or {}
 
-                        if 'message' in data:
-                            content = data['message'].get('content', '')
-                            if content:
-                                chunk_count += 1
-                                logger.debug(
-                                    f"[WORKER_DEBUG] Emitting chunk {chunk_count}: content='{content[:20]}...', msg_id='{streaming_message_id}'")
+                        content = message.get("content") or ""
+                        if content:
+                            accumulated_content += content
+                            pending_chunks.append(content)
 
-                                # Validate content before emitting
-                                if not content.strip():
-                                    logger.warning(
-                                        f"[WORKER_DEBUG] Skipping empty chunk {chunk_count}")
-                                    continue
+                        # Ollama usually attaches tool_calls on the final/done chunk
+                        if message.get("tool_calls"):
+                            tool_calls = message.get("tool_calls")
 
-                                # Validate streaming message ID
-                                if not streaming_message_id or streaming_message_id == "msg_id_placeholder":
-                                    logger.error(
-                                        f"[WORKER_DEBUG] Invalid streaming message ID: '{streaming_message_id}', this will cause chunk processing to fail")
-                                    logger.error(
-                                        f"[WORKER_DEBUG] Available configuration keys: {list(self._configuration.keys())}")
-
-                                self.chunk_received.emit(
-                                    content, model, streaming_message_id, chunk_count)
-
-                                # Update progress periodically
-                                if chunk_count % 10 == 0:
-                                    self.progress_updated.emit(
-                                        f"Received {chunk_count} chunks...")
-                            else:
-                                logger.debug(
-                                    f"[WORKER_DEBUG] Skipping empty content from Ollama response")
-
-                        # Check for done signal
-                        if data.get('done', False):
+                        if data.get("done", False):
+                            if message.get("tool_calls"):
+                                tool_calls = message.get("tool_calls")
                             logger.debug(
-                                f"[ID:TH014] Chat streaming completed - Total chunks: {chunk_count}")
+                                f"[ID:TH014] Round {round_idx + 1} done "
+                                f"(tool_calls={bool(tool_calls)}, "
+                                f"content_len={len(accumulated_content)})"
+                            )
                             break
 
                     except json.JSONDecodeError as e:
@@ -328,7 +407,105 @@ class ChatStreamingWorker(StreamingWorker):
                         logger.error(
                             f"[ID:TH016] Error processing streaming chunk: {e}")
                         self.error.emit(f"Error processing chunk: {str(e)}")
-                        break
+                        return
+
+                can_run_more_tools = (
+                    tool_calls
+                    and tools
+                    and tool_service
+                    and round_idx < rounds - 1
+                )
+
+                if can_run_more_tools:
+                    messages.append({
+                        "role": "assistant",
+                        "content": accumulated_content or "",
+                        "tool_calls": tool_calls,
+                    })
+
+                    for call in tool_calls:
+                        if self._should_stop:
+                            break
+                        function = call.get("function") or {}
+                        name = function.get("name", "")
+                        raw_args = function.get("arguments", {})
+                        if isinstance(raw_args, str):
+                            try:
+                                raw_args = json.loads(
+                                    raw_args) if raw_args else {}
+                            except json.JSONDecodeError:
+                                raw_args = {"_raw": raw_args}
+
+                        self.progress_updated.emit(
+                            f"Investigating… {name} "
+                            f"(round {round_idx + 1}/{rounds})")
+                        logger.info(
+                            f"[ID:TH014A] Executing tool '{name}' args={raw_args}",
+                            print_to_terminal=True,
+                        )
+                        result = tool_service.execute(name, raw_args or {})
+                        if name in ("list_directory", "search_files"):
+                            used_list_or_search = True
+                        elif name == "read_file":
+                            # Treat clear tool errors as unsuccessful reads
+                            result_l = (result or "").lower()
+                            if not result_l.startswith("error"):
+                                read_file_succeeded = True
+                        messages.append({
+                            "role": "tool",
+                            "content": result,
+                        })
+
+                    # Continue to next model round with tool results
+                    continue
+
+                # Soft nudge: model tried to finish after list/search only
+                needs_evidence_nudge = (
+                    tools
+                    and tool_service
+                    and not tool_calls
+                    and not read_file_succeeded
+                    and used_list_or_search
+                    and not evidence_nudge_sent
+                    and round_idx < rounds - 1
+                )
+                if needs_evidence_nudge:
+                    evidence_nudge_sent = True
+                    nudge = (
+                        "You have only listed or searched so far. "
+                        "Read 1–3 key docs that explain purpose "
+                        "(README, architecture/overview, or setup guides), "
+                        "then answer with evidence from those files."
+                    )
+                    messages.append({
+                        "role": "assistant",
+                        "content": accumulated_content or "",
+                    })
+                    messages.append({
+                        "role": "system",
+                        "content": nudge,
+                    })
+                    self.progress_updated.emit(
+                        f"Investigating… need file evidence "
+                        f"(round {round_idx + 1}/{rounds})")
+                    logger.info(
+                        "[ID:TH014B] Soft evidence nudge: continue after "
+                        "list/search without read_file",
+                        print_to_terminal=True,
+                    )
+                    continue
+
+                # Final answer round — emit buffered content to the UI
+                for content in pending_chunks:
+                    if not content.strip():
+                        continue
+                    chunk_count += 1
+                    self.chunk_received.emit(
+                        content, model, streaming_message_id, chunk_count)
+                    if chunk_count % 10 == 0:
+                        self.progress_updated.emit(
+                            f"Received {chunk_count} chunks...")
+                break
 
             self.progress_updated.emit(
                 f"Chat streaming completed - {chunk_count} chunks")
@@ -391,8 +568,9 @@ class AudioStreamingWorker(StreamingWorker):
             logger.error(
                 f"[ID:TH022] Error configuring audio streaming worker: {e}")
 
+    @Slot()
     def start_audio_streaming(self):
-        """Start audio streaming operation."""
+        """Start audio streaming operation (worker QThread)."""
         try:
             self._log_thread_info("starting audio streaming")
             self._running = True
@@ -524,8 +702,9 @@ class VoiceProcessingWorker(StreamingWorker):
             logger.error(
                 f"[ID:TH030] Error configuring voice processing worker: {e}")
 
+    @Slot()
     def start_voice_processing(self):
-        """Start voice processing operation."""
+        """Start voice processing operation (worker QThread)."""
         try:
             print(f"[VOICE WORKER] 🎤 Starting voice processing operation")
             self._log_thread_info("starting voice processing")
@@ -810,8 +989,9 @@ class MonitoringWorker(StreamingWorker):
             logger.error(
                 f"[ID:TH030] Error configuring monitoring worker: {e}")
 
+    @Slot()
     def start_monitoring(self):
-        """Start monitoring operation."""
+        """Start monitoring operation (worker QThread)."""
         try:
             self._log_thread_info("starting monitoring")
             self._running = True

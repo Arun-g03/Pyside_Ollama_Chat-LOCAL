@@ -469,6 +469,25 @@ class ChatDisplay(QWidget):
         except Exception as e:
             logger.error(f"Error adding message: {e}")
 
+    def show_tool_permission_prompt(self, request):
+        """Insert an in-chat permission banner (not a chat message bubble)."""
+        try:
+            from pyside_chat.ui.tabs.chat_tab.tool_permission_banner import (
+                ToolPermissionBanner,
+            )
+            banner = ToolPermissionBanner(request, parent=self.messages_widget)
+            self.messages_layout.insertWidget(
+                self.messages_layout.count() - 1, banner)
+            self._scroll_to_bottom()
+            return banner
+        except Exception as e:
+            logger.error(f"Error showing tool permission prompt: {e}")
+            try:
+                request.resolve(False, remember=False, resolution="deny")
+            except Exception:
+                pass
+            return None
+
     def append_to_chat(self, sender: str, message: str, is_code: bool = False):
         import traceback
 

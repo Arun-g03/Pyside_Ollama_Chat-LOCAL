@@ -17,11 +17,13 @@ class PersonalityTab(QWidget):
     # Signals
     personality_changed = Signal(str)  # Emitted when personality changes
 
-    def __init__(self, parent=None, config_manager=None):
+    def __init__(self, parent=None, config_manager=None, personality_model=None):
         super().__init__(parent)
         self.parent = parent
         self.config_manager = config_manager
-        self.personality_model = PersonalityModel(config_manager=config_manager)
+        # Reuse shared service when provided (avoids double profile load at startup)
+        self.personality_model = personality_model or PersonalityModel(
+            config_manager=config_manager)
         self.setup_ui()
         self.load_personalities()
 
@@ -791,7 +793,11 @@ class PersonalityTab(QWidget):
                 self.update_personality_info(first_personality)
         else:
             # If no personalities are available, show an error dialog
-            show_error_dialog(self, "No Personalities Found", "No personality files found in the 'personalities' directory. Please ensure you have personality files or check the directory path.")
+            show_error_dialog(
+                title="No Personalities Found",
+                message="No personality files found in the 'personalities' directory. Please ensure you have personality files or check the directory path.",
+                parent=self
+            )
 
 
     def update_system_personalities_list(self):

@@ -5,8 +5,8 @@
   "auto_save_enabled": true,
   "spellcheck_enabled": true,
   "window_size": {
-    "width": 1510,
-    "height": 658
+    "width": 1482,
+    "height": 1237
   },
   "chat_settings": {
     "max_tokens": 2048,
@@ -29,6 +29,16 @@
     "tts_streaming": true,
     "allow_interruptions": false,
     "interruption_threshold": 0.5
+  },
+  "filesystem_tools": {
+    "enabled": true,
+    "allowed_roots": [
+      "D:\\GITHUB_REPOs\\Web_Portfolio\\docs",
+      "D:\\GITHUB_REPOs\\Web_Portfolio"
+    ],
+    "max_file_bytes": 100000,
+    "max_search_results": 50,
+    "max_rounds": 16
   },
   "enhancement_enabled": false,
   "history_enabled": true,

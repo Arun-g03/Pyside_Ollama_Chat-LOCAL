@@ -17,6 +17,7 @@ ollama>=0.1.7                     # Official Ollama Python client library
 # TEXT PROCESSING AND FORMATTING
 # =============================================================================
 pygments>=2.15.0                  # Code syntax highlighting
+markdown>=3.5.0                   # Assistant message Markdown → HTML
 pyenchant>=3.2.2                  # Spellchecker functionality
 
 # =============================================================================

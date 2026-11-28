@@ -1083,6 +1083,16 @@ class ChatTab(QWidget):
         logger.debug("chat_display.append_to_chat completed",
                      print_to_terminal=True)
 
+    def show_tool_permission_prompt(self, request):
+        """Show filesystem tool allow/deny strip in the chat stream (not a chat bubble)."""
+        if hasattr(self, "chat_display") and self.chat_display:
+            return self.chat_display.show_tool_permission_prompt(request)
+        try:
+            request.resolve(False, remember=False, resolution="deny")
+        except Exception:
+            pass
+        return None
+
         # Force immediate UI update for new messages
         chat_renderer = self.chat_display.get_streaming_handler()
         if chat_renderer and hasattr(chat_renderer, 'request_render'):

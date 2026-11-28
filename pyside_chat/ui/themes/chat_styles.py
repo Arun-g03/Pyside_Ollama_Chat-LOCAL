@@ -5,7 +5,10 @@ Consolidates all chat styling logic in one place for consistency and maintainabi
 
 from typing import Dict, Any
 from html import escape
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit, QSizePolicy, QMenu, QApplication
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit, QTextBrowser,
+    QSizePolicy, QMenu, QApplication, QFrame,
+)
 from PySide6.QtCore import Qt, QRect, QPoint, QSize
 from PySide6.QtGui import QPainter, QPen, QBrush, QColor, QFont, QPainterPath, QAction
 import logging
@@ -76,123 +79,140 @@ class ChatBubbleWidget(QWidget):
 
     def setup_layout(self):
         """Setup the widget layout"""
-        # Create content label
-        self.content_label = QLabel(self)
-        self.content_label.setWordWrap(True)
-        self.content_label.setTextFormat(Qt.TextFormat.RichText)
+        from pyside_chat.ui.themes.message_formatter import MessageFormatter
 
-        # Format content with two-line layout: sender name on first line, content on second line
-        if self.bubble_type == 'system':
-            formatted_content = f"<b>System:</b><br>{escape(self.content)}"
-        elif self.bubble_type in ['thought', 'thinking']:
-            formatted_content = f"<b>{self.sender}:</b><br>{self.content}"
+        # AI / thought content uses QTextBrowser so Markdown HTML (lists, code, tables) renders
+        use_browser = (not self.is_user) and self.bubble_type in (
+            'message', 'thought', 'thinking')
+
+        if use_browser:
+            self.content_label = QTextBrowser(self)
+            self.content_label.setOpenExternalLinks(True)
+            self.content_label.setFrameShape(QFrame.Shape.NoFrame)
+            self.content_label.setHorizontalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.content_label.setVerticalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.content_label.setReadOnly(True)
+            self.content_label.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self.content_label.setMinimumHeight(0)
+            doc = self.content_label.document()
+            doc.setDocumentMargin(0)
+            # Kill default QTextBrowser paragraph spacing that inflates height
+            doc.setDefaultStyleSheet(
+                "p { margin-top: 4px; margin-bottom: 4px; }"
+                "ul, ol { margin-top: 4px; margin-bottom: 4px; }"
+                "li { margin-top: 1px; margin-bottom: 1px; }"
+                "h1, h2, h3, h4 { margin-top: 8px; margin-bottom: 4px; }"
+            )
+            self._uses_browser = True
         else:
-            formatted_content = f"<b>{self.sender}:</b><br>{self.content}"
+            self.content_label = QLabel(self)
+            self.content_label.setWordWrap(True)
+            self.content_label.setTextFormat(Qt.TextFormat.RichText)
+            self._uses_browser = False
 
-        self.content_label.setText(formatted_content)
+        # Format body: Markdown for assistant, escaped plain for user/system
+        if self.bubble_type == 'system':
+            body = escape(self.content).replace('\n', '<br>')
+            formatted_content = f"<b>System:</b><br>{body}"
+        elif self.is_user:
+            body = escape(self.content).replace('\n', '<br>')
+            formatted_content = f"<b>{escape(self.sender)}:</b><br>{body}"
+        else:
+            body = MessageFormatter.cleanup_message(self.sender, self.content)
+            formatted_content = (
+                f'<div style="color:{self.colors["text"].name()};">'
+                f'<div style="margin:0 0 4px 0;"><b>{escape(self.sender)}:</b></div>'
+                f'{body}</div>'
+            )
 
-        # Set text color and make background transparent
+        if self._uses_browser:
+            self.content_label.setHtml(formatted_content)
+        else:
+            self.content_label.setText(formatted_content)
+
         self.content_label.setStyleSheet(
-            f"color: {self.colors['text'].name()}; background: transparent; border: none;")
+            f"color: {self.colors['text'].name()}; background: transparent; border: none;"
+            "padding: 0px; margin: 0px;")
 
-        # No layout needed since we position manually in paintEvent
+        # Prefer height-for-width so layout doesn't keep a stale tall sizeHint
+        self.setSizePolicy(QSizePolicy.Policy.Preferred,
+                           QSizePolicy.Policy.Minimum)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        padding = 16
+        bubble_width = self._bubble_width_for(width)
+        content_width = max(int(bubble_width - padding), 50)
+        content_size = self._measure_content(content_width)
+        vertical_padding = 10
+        return int(content_size.height() + vertical_padding + 8)
+
+    def minimumSizeHint(self):
+        return QSize(150, 32)
+
+    def _bubble_width_for(self, widget_width: int) -> float:
+        available_width = max(widget_width - 16, 200)
+        if self.is_user:
+            return max(min(available_width * 0.6, 800), 200)
+        if self.bubble_type == 'system':
+            return max(min(available_width * 0.7, available_width * 0.85), 200)
+        if self.bubble_type in ['thought', 'thinking']:
+            return max(available_width * 0.9, 300)
+        return max(min(available_width * 0.85, 900), 250)
+
+    def _measure_content(self, content_width: int) -> QSize:
+        """Measure rendered content height at a given width."""
+        w = max(int(content_width), 50)
+        if getattr(self, '_uses_browser', False):
+            doc = self.content_label.document()
+            doc.setTextWidth(w)
+            # idealHeight avoids some viewport padding; +2 for anti-clip
+            height = int(doc.size().height()) + 2
+            return QSize(w, max(height, 20))
+        self.content_label.setFixedWidth(w)
+        hint = self.content_label.sizeHint()
+        return QSize(w, max(hint.height(), 20))
+
+    def _sync_fixed_height(self):
+        """Lock widget height to content so QTextBrowser can't leave empty gaps."""
+        target = self.heightForWidth(max(self.width(), 200))
+        if abs(self.height() - target) > 1:
+            self.setFixedHeight(target)
 
     def paintEvent(self, event):
         """Custom paint event to draw rounded bubble"""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Get content label size and position
-        content_size = self.content_label.sizeHint()
-
-        # Calculate dynamic bubble width based on parent container
-        padding = 16  # Padding around content
-        available_width = self.width() - 16  # Available width minus margins
-
-        # Calculate maximum bubble width based on content and available space
-        if self.is_user:
-            # User messages: use 60% of available width, max 800px, min 200px
-            max_bubble_width = max(min(available_width * 0.6, 800), 200)
-        elif self.bubble_type == 'system':
-            # System messages: use 85% of available width, min 250px
-            max_bubble_width = max(available_width * 0.85, 250)
-        elif self.bubble_type in ['thought', 'thinking']:
-            # Thought bubbles: use 90% of available width for better readability, min 300px
-            max_bubble_width = max(available_width * 0.9, 300)
-        else:
-            # AI messages: use 85% of available width, max 800px, min 250px
-            max_bubble_width = max(min(available_width * 0.85, 800), 250)
-
-        # Calculate bubble dimensions based on content and available space
-        content_width = content_size.width()
-        # Smart width calculation: use full width for longer content, content-based for shorter
-        content_length = len(self.content)
-        is_long_content = content_length > 100  # Threshold for "long" content
-
-        if self.bubble_type == 'system':
-            # System messages: always content-based since they're usually short
-            bubble_width = max(min(content_width + padding,
-                               available_width * 0.7), 200)
-        elif self.bubble_type in ['thought', 'thinking']:
-            # Thought bubbles: use full width for long thoughts, content-based for short ones
-            if is_long_content:
-                bubble_width = max(available_width * 0.9, 300)
-            else:
-                bubble_width = max(
-                    min(content_width + padding, available_width * 0.85), 250)
-        else:
-            if is_long_content:
-                bubble_width = max_bubble_width
-            else:
-                bubble_width = max(
-                    min(content_width + padding, max_bubble_width), 150)
-
-        # Improved vertical padding for better text bubble styling
-        # Large messages: reduce vertical padding for more compact display
-        # Small messages: increase horizontal space usage
-        if content_length > 200:
-            # Very long content: minimal padding
-            vertical_padding = 4
-        elif content_length > 100:
-            # Long content: reduced padding
-            vertical_padding = 8
-        elif content_length > 50:
-            # Medium content: standard padding
-            vertical_padding = 12
-        else:
-            # Short content: more padding for better visual balance
-            vertical_padding = 16
-            
+        padding = 16
+        bubble_width = self._bubble_width_for(self.width())
+        content_width = max(int(bubble_width - padding), 50)
+        content_size = self._measure_content(content_width)
+        vertical_padding = 10
         bubble_height = content_size.height() + vertical_padding
 
-        # Calculate bubble position based on alignment
         if self.is_user:
-            # User messages: align to right
             bubble_x = self.width() - bubble_width - 8
-        elif self.bubble_type == 'system':
-            # System messages: left align
-            bubble_x = 8
         else:
-            # AI messages: align to left
             bubble_x = 8
 
-        bubble_y = 4  # Small top margin
+        bubble_y = 4
+        content_y = bubble_y + 5
 
-        # Update content label width to use full bubble width
-        content_width = bubble_width - padding
-        # Position content with improved padding for better text bubble styling
-        # Large messages: minimal top padding for compact display
-        # Small messages: more balanced padding
-        if content_length > 200:
-            content_y = bubble_y + 2  # Minimal top padding for very long content
-        elif content_length > 100:
-            content_y = bubble_y + 4  # Reduced top padding for long content
-        elif content_length > 50:
-            content_y = bubble_y + 6  # Standard top padding for medium content
-        else:
-            content_y = bubble_y + 8  # More top padding for short content
-        self.content_label.setGeometry(bubble_x + padding // 2, content_y,
-                                       content_width, content_size.height())
+        self.content_label.setGeometry(
+            int(bubble_x + padding // 2),
+            int(content_y),
+            int(content_width),
+            int(content_size.height()),
+        )
+        # Keep browser from reserving Expanding empty space
+        if getattr(self, '_uses_browser', False):
+            self.content_label.setFixedHeight(int(content_size.height()))
 
         # Create rounded rectangle path for the bubble
         path = QPainterPath()
@@ -219,54 +239,11 @@ class ChatBubbleWidget(QWidget):
 
     def sizeHint(self):
         """Provide size hint for the widget"""
-        content_size = self.content_label.sizeHint()
-        padding = 16
-
-        # Calculate dynamic width based on parent container
-        if self.parent():
-            available_width = self.parent().width() - 16
-            if self.is_user:
-                max_bubble_width = max(min(available_width * 0.6, 800), 200)
-            elif self.bubble_type == 'system':
-                max_bubble_width = max(available_width * 0.85, 250)
-            elif self.bubble_type in ['thought', 'thinking']:
-                max_bubble_width = max(available_width * 0.9, 300)
-            else:
-                max_bubble_width = max(min(available_width * 0.85, 800), 250)
-        else:
-            # Fallback to fixed width if no parent
-            max_bubble_width = 500
-
-        # Smart width calculation for sizeHint
-        content_width = content_size.width()
-        content_length = len(self.content)
-        is_long_content = content_length > 100  # Same threshold as paintEvent
-
-        if self.bubble_type == 'system':
-            bubble_width = max(min(content_width + padding,
-                               max_bubble_width * 0.7), 200)
-        elif self.bubble_type in ['thought', 'thinking']:
-            if is_long_content:
-                bubble_width = max(max_bubble_width * 0.9, 300)
-            else:
-                bubble_width = max(
-                    min(content_width + padding, max_bubble_width * 0.85), 250)
-        else:
-            if is_long_content:
-                bubble_width = max_bubble_width
-            else:
-                bubble_width = max(
-                    min(content_width + padding, max_bubble_width), 150)
-
-        # Use reduced vertical padding for consistent sizing
-        # Use minimal padding for long content, slightly more for short content
-        if content_length > 100:
-            vertical_padding = 0  # No padding for very long content
-        else:
-            vertical_padding = 8  # Slightly more padding for short content
-        bubble_height = content_size.height() + vertical_padding
-
-        return QSize(bubble_width + 16, bubble_height + 8)  # Add margins
+        width = self.width() if self.width() > 50 else (
+            self.parent().width() if self.parent() else 500)
+        height = self.heightForWidth(max(int(width), 200))
+        bubble_width = self._bubble_width_for(max(int(width), 200))
+        return QSize(int(bubble_width + 16), int(height))
 
     def _show_context_menu(self, position):
         """Show context menu for the bubble widget"""
@@ -309,8 +286,13 @@ class ChatBubbleWidget(QWidget):
     def _handle_resize(self, event):
         """Handle resize events to update bubble layout"""
         super().resizeEvent(event)
-        # Force a repaint to update the bubble layout
+        self._sync_fixed_height()
         self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # After first show, lock height to measured content width
+        self._sync_fixed_height()
 
     def _copy_sender(self):
         """Copy just the sender name"""

@@ -33,6 +33,8 @@ class EventBus:
             self._on_worker_progress)
         self.threading_service.finished.connect(self._on_worker_finished)
         self.threading_service.error.connect(self._on_worker_error)
+        self.threading_service.tool_permission_requested.connect(
+            self._on_tool_permission_requested)
 
         self._current_response_model = None
         self._tts_finished = False  # Track TTS completion
@@ -85,21 +87,9 @@ class EventBus:
             # Connect chat tab signals with better error handling
             self._connect_chat_tab_signals()
 
-            # Connect model tab signals
-            model_tab = self.ui_manager.get_model_tab()
-            if model_tab:
-                model_tab.model_pull_requested.connect(
-                    ollama_service.pull_model)
-                model_tab.model_remove_requested.connect(
-                    ollama_service.remove_model)
-                model_tab.model_update_requested.connect(
-                    ollama_service.update_model)
-
-            # Connect personality tab signals
-            personality_tab = self.ui_manager.get_personality_tab()
-            if personality_tab:
-                personality_tab.personality_changed.connect(
-                    self._on_personality_changed)
+            # Model / personality tabs may still be lazy placeholders at startup
+            self._connect_model_tab_signals()
+            self._connect_personality_tab_signals()
 
             # Connect conversation manager signals
             conversation_manager = self.service_manager.get_conversation_manager()
@@ -125,6 +115,57 @@ class EventBus:
         except Exception as e:
             logger.error(f"[ID:0222] Error setting up connections: {e}")
             raise
+
+    def on_lazy_tab_created(self, name: str, widget):
+        """Wire signals when a deferred tab is materialized."""
+        try:
+            if name == "model":
+                self._connect_model_tab_signals()
+                # Refresh model list into the new tab if we already have one
+                try:
+                    models = self.service_manager.get_ollama_service().get_models()
+                    if models and hasattr(widget, "update_model_list"):
+                        widget.update_model_list(models)
+                except Exception:
+                    pass
+            elif name == "personality":
+                self._connect_personality_tab_signals()
+            logger.debug(f"[EVENT_BUS] Lazy tab wired: {name}")
+        except Exception as e:
+            logger.error(f"[EVENT_BUS] Error wiring lazy tab '{name}': {e}")
+
+    def _connect_model_tab_signals(self):
+        """Connect model tab signals if the tab exists."""
+        model_tab = self.ui_manager.get_model_tab()
+        if not model_tab:
+            return
+        ollama_service = self.service_manager.get_ollama_service()
+        try:
+            model_tab.model_pull_requested.disconnect()
+        except Exception:
+            pass
+        try:
+            model_tab.model_remove_requested.disconnect()
+        except Exception:
+            pass
+        try:
+            model_tab.model_update_requested.disconnect()
+        except Exception:
+            pass
+        model_tab.model_pull_requested.connect(ollama_service.pull_model)
+        model_tab.model_remove_requested.connect(ollama_service.remove_model)
+        model_tab.model_update_requested.connect(ollama_service.update_model)
+
+    def _connect_personality_tab_signals(self):
+        """Connect personality tab signals if the tab exists."""
+        personality_tab = self.ui_manager.get_personality_tab()
+        if not personality_tab:
+            return
+        try:
+            personality_tab.personality_changed.disconnect()
+        except Exception:
+            pass
+        personality_tab.personality_changed.connect(self._on_personality_changed)
 
     def _setup_chat_tab_retry(self):
         """Set up chat tab signal connections with a retry mechanism."""
@@ -466,14 +507,19 @@ class EventBus:
                 f"Error sending to Ollama: {str(e)}")
 
     def _clean_messages_for_ollama(self, messages: List[Dict]) -> List[Dict]:
-        """Clean messages for Ollama API (remove internal fields)"""
+        """Clean messages for Ollama API (remove internal fields, keep tool fields)."""
         cleaned_messages = []
         for message in messages:
-            # Only include role and content for Ollama
+            role = message.get("role", "user")
             cleaned_message = {
-                "role": message.get("role", "user"),
-                "content": message.get("content", "")
+                "role": role,
+                "content": message.get("content", ""),
             }
+            # Preserve tool-calling fields when present (multi-turn tool history)
+            if message.get("tool_calls"):
+                cleaned_message["tool_calls"] = message["tool_calls"]
+            if role == "tool" and message.get("name"):
+                cleaned_message["name"] = message["name"]
             cleaned_messages.append(cleaned_message)
         return cleaned_messages
 
@@ -851,6 +897,21 @@ class EventBus:
             logger.error(
                 f"[ID:0164] Worker error handler traceback: {traceback.format_exc()}")
 
+    def _on_tool_permission_requested(self, request):
+        """Show in-chat allow/deny strip for out-of-sandbox tool paths."""
+        try:
+            chat_tab = self.ui_manager.get_chat_tab()
+            if chat_tab and hasattr(chat_tab, "show_tool_permission_prompt"):
+                chat_tab.show_tool_permission_prompt(request)
+            else:
+                request.resolve(False, remember=False, resolution="deny")
+        except Exception as e:
+            logger.error(f"[ID:TOOL_PERM] Error showing tool permission prompt: {e}")
+            try:
+                request.resolve(False, remember=False, resolution="deny")
+            except Exception:
+                pass
+
     def _handle_worker_error_safe(self, error_message):
         """Safely handle worker error in main thread"""
         try:
@@ -1198,9 +1259,14 @@ class EventBus:
         ollama_service = self.service_manager.get_ollama_service()
         models = ollama_service.get_models() or ["llama2"]
 
-        personality_tab = self.ui_manager.get_personality_tab()
-        personalities = personality_tab.personality_model.get_available_personalities() or [
-            "assistant"]
+        personalities = ["assistant"]
+        personality_service = self.service_manager.get_personality_service()
+        if personality_service and hasattr(personality_service, "get_available_personalities"):
+            personalities = personality_service.get_available_personalities() or personalities
+        else:
+            personality_tab = self.ui_manager.get_personality_tab()
+            if personality_tab:
+                personalities = personality_tab.personality_model.get_available_personalities() or personalities
 
         dialog = SettingsDialog(
             self.service_manager.config_manager, models, personalities, self.main_window)
@@ -1275,13 +1341,24 @@ class EventBus:
     def _on_refresh_personalities(self):
         """Refresh the list of available personalities"""
         try:
-            personality_tab = self.ui_manager.get_personality_tab()
-            if personality_tab:
-                personalities = personality_tab.get_available_personalities()
-                if personalities:
-                    chat_tab = self.ui_manager.get_chat_tab()
-                    if chat_tab:
-                        chat_tab.update_personality_list(personalities)
+            personalities = None
+            personality_service = self.service_manager.get_personality_service()
+            if personality_service:
+                # PersonalityModel wraps service; prefer shared instance over lazy tab
+                if hasattr(personality_service, "get_available_personalities"):
+                    personalities = personality_service.get_available_personalities()
+                elif hasattr(personality_service, "service"):
+                    personalities = personality_service.service.get_available_personalities()
+
+            if not personalities:
+                personality_tab = self.ui_manager.get_personality_tab()
+                if personality_tab and hasattr(personality_tab, "get_available_personalities"):
+                    personalities = personality_tab.get_available_personalities()
+
+            if personalities:
+                chat_tab = self.ui_manager.get_chat_tab()
+                if chat_tab:
+                    chat_tab.update_personality_list(personalities)
         except Exception as e:
             from pyside_chat.core.logging.helpers import LoggingHelpers
             LoggingHelpers.log_error("refresh_personalities", e)

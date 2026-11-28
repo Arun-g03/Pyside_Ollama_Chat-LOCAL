@@ -153,6 +153,8 @@ class PersistentThreadPool(QObject):
                 # Check if we have idle threads available
                 if self.idle_threads[thread_type]:
                     thread = self.idle_threads[thread_type].pop(0)
+                    if not thread.isRunning():
+                        thread.start()
 
                     # Log configuration state of retrieved thread
                     if hasattr(thread, 'worker') and thread.worker:
@@ -289,12 +291,15 @@ class PersistentThreadPool(QObject):
             thread.setObjectName(
                 f"{thread_type.capitalize()}Thread_{id(thread)}")
 
-            # Create worker but don't start it yet
+            # Create worker on this QThread's event loop (not the UI thread)
             worker = worker_class()
             worker.moveToThread(thread)
 
             # Store worker reference for later use
             thread.worker = worker
+
+            # Start the thread event loop now so QueuedConnection starts work
+            thread.start()
 
             # Register thread for monitoring
             from .thread_monitor import get_global_thread_monitor

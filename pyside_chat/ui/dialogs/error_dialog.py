@@ -16,10 +16,14 @@ class ErrorDialog(QMessageBox):
         self.setWindowTitle(title)
         self.setText(message)
 
-        # Add copy button
-        copy_button = QPushButton("Copy Error")
+        # OK dismisses the dialog (ActionRole alone cannot close a QMessageBox)
+        self.setStandardButtons(QMessageBox.StandardButton.Ok)
+        self.setDefaultButton(QMessageBox.StandardButton.Ok)
+        self.setEscapeButton(QMessageBox.StandardButton.Ok)
+
+        # Add copy button (does not dismiss)
+        copy_button = self.addButton("Copy Error", QMessageBox.ButtonRole.ActionRole)
         copy_button.clicked.connect(self.copy_error)
-        self.addButton(copy_button, QMessageBox.ButtonRole.ActionRole)
 
         # Store details for copying
         self.error_details = details if details else message
@@ -61,31 +65,29 @@ class ErrorDialog(QMessageBox):
     def copy_error(self):
         """Copy error details to clipboard"""
         try:
-            clipboard = QClipboard()
+            clipboard = QApplication.clipboard()
             clipboard.setText(self.error_details)
             logger.debug("Error details copied to clipboard")
 
             # Temporarily change button text to show success
-            copy_button = self.findChild(QPushButton, "")
-            if copy_button and copy_button.text() == "Copy Error":
-                copy_button.setText("Copied!")
-                copy_button.setStyleSheet("""
-                    QPushButton {
-                        background-color: #107c10;
-                        color: #ffffff;
-                        border: none;
-                        border-radius: 4px;
-                        padding: 8px 16px;
-                        font-size: 12px;
-                        font-weight: bold;
-                        min-width: 80px;
-                    }
-                """)
-
-                # Reset button text after 2 seconds
-
-                QTimer.singleShot(
-                    2000, lambda: self.reset_copy_button(copy_button))
+            for copy_button in self.findChildren(QPushButton):
+                if copy_button.text() == "Copy Error":
+                    copy_button.setText("Copied!")
+                    copy_button.setStyleSheet("""
+                        QPushButton {
+                            background-color: #107c10;
+                            color: #ffffff;
+                            border: none;
+                            border-radius: 4px;
+                            padding: 8px 16px;
+                            font-size: 12px;
+                            font-weight: bold;
+                            min-width: 80px;
+                        }
+                    """)
+                    QTimer.singleShot(
+                        2000, lambda: self.reset_copy_button(copy_button))
+                    break
 
         except Exception as e:
             logger.error(f"Failed to copy error to clipboard: {e}")
@@ -119,6 +121,7 @@ class DetailedErrorDialog(QDialog):
         self.setWindowTitle(title)
         self.setModal(True)
         self.setMinimumSize(500, 300)
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, True)
 
         # Store error details
         self.error_details = f"Title: {title}\nMessage: {message}\nDetails: {details}\nTraceback: {traceback}"
@@ -176,8 +179,9 @@ class DetailedErrorDialog(QDialog):
         copy_button.clicked.connect(self.copy_error)
         button_layout.addWidget(copy_button)
 
-        # OK button
+        # OK dismisses the dialog (Esc / window X use QDialog.reject)
         ok_button = QPushButton("OK")
+        ok_button.setDefault(True)
         ok_button.clicked.connect(self.accept)
         button_layout.addWidget(ok_button)
 
@@ -229,7 +233,7 @@ class DetailedErrorDialog(QDialog):
     def copy_error(self):
         """Copy error details to clipboard"""
         try:
-            clipboard = QClipboard()
+            clipboard = QApplication.clipboard()
             clipboard.setText(self.error_details)
             logger.debug("Detailed error copied to clipboard")
 

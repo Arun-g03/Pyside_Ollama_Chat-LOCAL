@@ -2,11 +2,9 @@ from pyside_chat.core.shared_imports.pyside_imports import *
 from pyside_chat.core.shared_imports.shared_imports import *
 
 
-# Import UI components
+# Import UI components needed for first paint (chat only).
+# Model / Personality / Memory tabs are imported on first activation.
 from pyside_chat.ui.tabs.chat_tab.chat_tab import ChatTab
-from pyside_chat.ui.tabs.model_tab import ModelTab
-from pyside_chat.ui.tabs.personality_tab import PersonalityTab
-from pyside_chat.ui.tabs.memory_tab import MemoryTab
 from pyside_chat.ui.tabs.tab_styles import TabStyles
 from pyside_chat.ui.themes.styles import light_stylesheet, dark_stylesheet
 from pyside_chat.core.utils.prompts import PromptFormatter
@@ -30,17 +28,25 @@ class UIManager:
         self.config_manager = config_manager
         self.tabs: Optional[QTabWidget] = None
         self.chat_tab: Optional[ChatTab] = None
-        self.model_tab: Optional[ModelTab] = None
-        self.personality_tab: Optional[PersonalityTab] = None
-        self.memory_tab: Optional[MemoryTab] = None
+        self.model_tab = None
+        self.personality_tab = None
+        self.memory_tab = None
         self.status_bar: Optional[QStatusBar] = None
         self.status_var: str = ""
+
+        # Deferred tab construction state
+        self._memory_enabled = False
+        self._conversation_manager = None
+        self._memory_service = None
+        self._personality_service = None
+        self._lazy_tab_indexes = {}  # name -> tab index of placeholder
+        self._on_tab_created = None  # optional callback(name, widget)
 
         # Menu actions for external connections
         self.menu_actions = {}
 
-    def setup_ui(self, conversation_manager, summarization_service, memory_enabled, memory_service=None):
-        """Setup the main UI components"""
+    def setup_ui(self, conversation_manager, summarization_service, memory_enabled, memory_service=None, personality_service=None):
+        """Setup the main UI components (chat eager; other tabs lazy)."""
         try:
             # Set window properties
             self.main_window.setWindowTitle(
@@ -62,30 +68,33 @@ class UIManager:
             self.tabs.setStyleSheet(TabStyles.get_tab_style())
             main_layout.addWidget(self.tabs)
 
-            # Create and add tabs with reduced coupling
+            self._conversation_manager = conversation_manager
+            self._memory_enabled = bool(memory_enabled)
+            self._memory_service = memory_service
+            self._personality_service = personality_service
+
+            # Chat tab is required for first paint
             self.chat_tab = ChatTab(
-                # Pass main window as parent so chat tab can access chat controller
                 parent=self.main_window,
                 conversation_manager=conversation_manager,
                 summarization_service=summarization_service,
                 config_manager=self.config_manager
             )
-            self.model_tab = ModelTab()
-            self.personality_tab = PersonalityTab(config_manager=self.config_manager)
-
             self.tabs.addTab(self.chat_tab, "Chat")
-            self.tabs.addTab(self.model_tab, "Model Manager")
-            self.tabs.addTab(self.personality_tab, "Personalities")
 
-            # Conditionally add memory tab
-            if memory_enabled:
-                self.memory_tab = MemoryTab(memory_service=memory_service)
-                if hasattr(self.memory_tab, 'set_conversation_service'):
-                    self.memory_tab.set_conversation_service(
-                        conversation_manager)
-                self.tabs.addTab(self.memory_tab, "Memory")
-            else:
-                self.memory_tab = None
+            # Placeholders for secondary tabs — built on first click
+            self.model_tab = None
+            self.personality_tab = None
+            self.memory_tab = None
+            self._lazy_tab_indexes = {
+                "model": self.tabs.addTab(QWidget(), "Model Manager"),
+                "personality": self.tabs.addTab(QWidget(), "Personalities"),
+            }
+            if self._memory_enabled:
+                self._lazy_tab_indexes["memory"] = self.tabs.addTab(
+                    QWidget(), "Memory")
+
+            self.tabs.currentChanged.connect(self._on_tab_changed)
 
             # Setup status bar
             self.status_bar = QStatusBar(self.main_window)
@@ -93,11 +102,102 @@ class UIManager:
             self.status_var = PromptFormatter.format_status_message("ready")
             self.status_bar.showMessage(self.status_var)
 
-            logger.info("[ID:0106] UI setup completed successfully")
+            logger.info(
+                "[ID:0106] UI setup completed (chat eager; other tabs lazy)",
+                print_to_terminal=True,
+            )
 
         except Exception as e:
             logger.error(f"[ID:0105] Error setting up UI: {e}")
             raise
+
+    def set_tab_created_callback(self, callback):
+        """Register callback(name, widget) invoked when a lazy tab is created."""
+        self._on_tab_created = callback
+
+    def _on_tab_changed(self, index: int):
+        """Materialize a lazy tab the first time it is selected."""
+        try:
+            for name, placeholder_index in list(self._lazy_tab_indexes.items()):
+                if index == placeholder_index:
+                    self.ensure_tab(name)
+                    break
+        except Exception as e:
+            logger.error(f"[ID:0106A] Error lazy-loading tab: {e}")
+
+    def ensure_tab(self, name: str):
+        """Create a secondary tab on demand. Returns the tab widget or None."""
+        if name == "model":
+            if self.model_tab is None:
+                from pyside_chat.ui.tabs.model_tab import ModelTab
+                self.model_tab = ModelTab()
+                idx = self._lazy_tab_indexes.get("model", 1)
+                self.tabs.removeTab(idx)
+                self.tabs.insertTab(idx, self.model_tab, "Model Manager")
+                self.tabs.setCurrentIndex(idx)
+                self._lazy_tab_indexes.pop("model", None)
+                # Recompute remaining placeholder indexes after remove/insert
+                self._reindex_lazy_tabs()
+                logger.info("[ID:0106B] Model tab created on demand", print_to_terminal=True)
+                if self._on_tab_created:
+                    self._on_tab_created("model", self.model_tab)
+            return self.model_tab
+
+        if name == "personality":
+            if self.personality_tab is None:
+                from pyside_chat.ui.tabs.personality_tab import PersonalityTab
+                self.personality_tab = PersonalityTab(
+                    config_manager=self.config_manager,
+                    personality_model=self._personality_service,
+                )
+                idx = self._lazy_tab_indexes.get("personality", 2)
+                self.tabs.removeTab(idx)
+                self.tabs.insertTab(idx, self.personality_tab, "Personalities")
+                self.tabs.setCurrentIndex(idx)
+                self._lazy_tab_indexes.pop("personality", None)
+                self._reindex_lazy_tabs()
+                logger.info(
+                    "[ID:0106C] Personality tab created on demand",
+                    print_to_terminal=True,
+                )
+                if self._on_tab_created:
+                    self._on_tab_created("personality", self.personality_tab)
+            return self.personality_tab
+
+        if name == "memory":
+            if not self._memory_enabled:
+                return None
+            if self.memory_tab is None:
+                from pyside_chat.ui.tabs.memory_tab import MemoryTab
+                self.memory_tab = MemoryTab(memory_service=self._memory_service)
+                if hasattr(self.memory_tab, "set_conversation_service"):
+                    self.memory_tab.set_conversation_service(
+                        self._conversation_manager)
+                idx = self._lazy_tab_indexes.get("memory", 3)
+                self.tabs.removeTab(idx)
+                self.tabs.insertTab(idx, self.memory_tab, "Memory")
+                self.tabs.setCurrentIndex(idx)
+                self._lazy_tab_indexes.pop("memory", None)
+                self._reindex_lazy_tabs()
+                logger.info("[ID:0106D] Memory tab created on demand", print_to_terminal=True)
+                if self._on_tab_created:
+                    self._on_tab_created("memory", self.memory_tab)
+            return self.memory_tab
+
+        return None
+
+    def _reindex_lazy_tabs(self):
+        """Refresh placeholder indexes after a tab was replaced."""
+        updated = {}
+        for i in range(self.tabs.count()):
+            title = self.tabs.tabText(i)
+            if title == "Model Manager" and self.model_tab is None:
+                updated["model"] = i
+            elif title == "Personalities" and self.personality_tab is None:
+                updated["personality"] = i
+            elif title == "Memory" and self.memory_tab is None:
+                updated["memory"] = i
+        self._lazy_tab_indexes = updated
 
     def setup_menu_bar(self):
         """Setup the menu bar with all actions"""
@@ -217,16 +317,16 @@ class UIManager:
         """Get the chat tab"""
         return self.chat_tab
 
-    def get_model_tab(self) -> Optional[ModelTab]:
-        """Get the model tab"""
+    def get_model_tab(self):
+        """Get the model tab (None until first opened)."""
         return self.model_tab
 
-    def get_personality_tab(self) -> Optional[PersonalityTab]:
-        """Get the personality tab"""
+    def get_personality_tab(self):
+        """Get the personality tab (None until first opened)."""
         return self.personality_tab
 
-    def get_memory_tab(self) -> Optional[MemoryTab]:
-        """Get the memory tab"""
+    def get_memory_tab(self):
+        """Get the memory tab (None until first opened)."""
         return self.memory_tab
 
     def get_tabs(self) -> Optional[QTabWidget]:

@@ -92,9 +92,8 @@ class ChatController(QObject):
         # EventBus reference for preventing duplicate message processing
         self.event_bus = None
         
-        # Voice service for TTS functionality
+        # Voice service for TTS — lazy; created on first TTS/voice use
         self.voice_service = None
-        self._initialize_voice_service()
         
         # Voice mode and message tracking
         self.voice_mode_enabled = False
@@ -1224,12 +1223,14 @@ class ChatController(QObject):
             pass
 
     def _initialize_voice_service(self):
-        """Initialize voice service for TTS functionality"""
+        """Initialize voice service for TTS functionality (on demand)."""
+        if self.voice_service:
+            return
         try:
             from pyside_chat.features.voice.voice_service import VoiceService
             self.voice_service = VoiceService.get_instance()
             if self.voice_service:
-                logger.debug("[VOICE_INIT] Voice service initialized successfully")
+                logger.debug("[VOICE_INIT] Voice service initialized on demand")
             else:
                 logger.warning("[VOICE_INIT] Voice service initialization failed")
         except Exception as e:
@@ -1244,7 +1245,8 @@ class ChatController(QObject):
                 logger.debug("[TTS_DIRECT] Empty text, skipping TTS")
                 print("[TTS_DIRECT] 🔇 Empty text, skipping TTS")
                 return
-                
+
+            self._initialize_voice_service()
             if not self.voice_service:
                 logger.debug("[TTS_DIRECT] No voice service available")
                 print("[TTS_DIRECT] 🔇 No voice service available")

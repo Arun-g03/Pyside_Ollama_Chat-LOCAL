@@ -46,6 +46,13 @@ class ConfigManager:
                 "coqui_speaker": "ED",
                 "eq_visualizer": "None",
                 "tts_streaming": True
+            },
+            "filesystem_tools": {
+                "enabled": True,
+                "allowed_roots": [],
+                "max_file_bytes": 100000,
+                "max_search_results": 50,
+                "max_rounds": 16
             }
         }
 

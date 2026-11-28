@@ -112,16 +112,8 @@ class ServiceManager:
             self.conversation_service.set_conversation_manager(
                 self.conversation_manager)
 
-            # Initialize voice service (singleton)
-            try:
-                from pyside_chat.features.voice.voice_service import VoiceService
-                self.voice_service = VoiceService.get_instance()
-                logger.info(
-                    "[ID:0097] Voice service initialized successfully")
-            except Exception as e:
-                logger.error(
-                    f"[ID:0098] Error initializing voice service: {e}")
-                self.voice_service = None
+            # Voice service is lazy — created on first get_voice_service()
+            self.voice_service = None
 
             # Initialize session variables
             self.session_variables = {
@@ -172,11 +164,23 @@ class ServiceManager:
         return self.personality_service
 
     def get_voice_service(self):
-        """Get the voice service instance"""
+        """Get the voice service instance (lazy — loads STT/TTS on first use)."""
+        if self.voice_service is None:
+            try:
+                from pyside_chat.features.voice.voice_service import VoiceService
+                self.voice_service = VoiceService.get_instance()
+                logger.info(
+                    "[ID:0097] Voice service initialized on demand",
+                    print_to_terminal=True,
+                )
+            except Exception as e:
+                logger.error(
+                    f"[ID:0098] Error initializing voice service: {e}")
+                self.voice_service = None
         return self.voice_service
 
     def is_voice_service_initialized(self) -> bool:
-        """Check if voice service has been initialized"""
+        """Check if voice service has already been created (does not create it)."""
         if self.voice_service:
             return self.voice_service.is_voice_available()
         return False
@@ -221,5 +225,5 @@ class ServiceManager:
 
     def _initialize_voice_service(self):
         """Initialize voice service only when needed"""
-        logger.debug("[ID:0102] Initializing voice service")
+        logger.debug("[ID:0102] Initializing voice service on demand")
         return self.get_voice_service()

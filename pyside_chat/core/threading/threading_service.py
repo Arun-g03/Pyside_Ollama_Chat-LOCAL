@@ -41,6 +41,7 @@ class ThreadingService(QObject):
     progress_updated = Signal(str)  # For progress updates
     finished = Signal()  # For completion
     error = Signal(str)  # For errors
+    tool_permission_requested = Signal(object)  # ToolPermissionRequest
     
     # Voice processing signals for UI updates
     voice_audio_level_changed = Signal(float)  # Audio level for UI
@@ -152,7 +153,8 @@ class ThreadingService(QObject):
                     "[ID:TS002E] Persistent thread pool is None, skipping initialization")
                 return
 
-            # Initialize chat streaming pool
+            # Chat streaming is needed for first messages — create now.
+            # Audio / monitoring / voice pools are deferred until first use.
             self.persistent_thread_pool.initialize_pool(
                 'chat_streaming',
                 ChatStreamingWorker,
@@ -161,35 +163,30 @@ class ThreadingService(QObject):
                 idle_timeout=300.0
             )
 
-            # Initialize audio streaming pool
-            self.persistent_thread_pool.initialize_pool(
-                'audio_streaming',
-                AudioStreamingWorker,
-                size=audio_streaming_size,
-                max_wait_time=10.0,
-                idle_timeout=180.0
-            )
-
-            # Initialize monitoring pool
-            self.persistent_thread_pool.initialize_pool(
-                'monitoring',
-                MonitoringWorker,
-                size=monitoring_size,
-                max_wait_time=5.0,
-                idle_timeout=600.0
-            )
-
-            # Initialize voice processing pool for voice service operations
-            self.persistent_thread_pool.initialize_pool(
-                'voice_processing',
-                VoiceProcessingWorker,  # Use dedicated voice processing worker
-                size=voice_processing_size,
-                max_wait_time=15.0,
-                idle_timeout=240.0
-            )
+            self._deferred_pool_specs = {
+                'audio_streaming': {
+                    'worker_class': AudioStreamingWorker,
+                    'size': audio_streaming_size,
+                    'max_wait_time': 10.0,
+                    'idle_timeout': 180.0,
+                },
+                'monitoring': {
+                    'worker_class': MonitoringWorker,
+                    'size': monitoring_size,
+                    'max_wait_time': 5.0,
+                    'idle_timeout': 600.0,
+                },
+                'voice_processing': {
+                    'worker_class': VoiceProcessingWorker,
+                    'size': voice_processing_size,
+                    'max_wait_time': 15.0,
+                    'idle_timeout': 240.0,
+                },
+            }
+            self._initialized_deferred_pools = set()
 
             logger.debug(
-                "[ID:TS003] Persistent thread pools initialized successfully")
+                "[ID:TS003] Chat streaming pool ready; other pools deferred until first use")
 
         except Exception as e:
             logger.error(
@@ -241,25 +238,25 @@ class ThreadingService(QObject):
                 streaming_message_id=streaming_message_id
             )
 
-            # Connect signals with QueuedConnection for thread safety
-            worker.chunk_received.connect(
-                self._on_chat_chunk_received, Qt.ConnectionType.QueuedConnection
-            )
-            worker.progress_updated.connect(
-                self._on_chat_progress_updated, Qt.ConnectionType.QueuedConnection
-            )
-            worker.finished.connect(
-                self._on_chat_streaming_finished, Qt.ConnectionType.QueuedConnection
-            )
-            worker.error.connect(
-                self._on_chat_streaming_error, Qt.ConnectionType.QueuedConnection
+            # Reconnect each run — pooled workers keep prior connections otherwise
+            # (duplicate chunk handlers → doubled / "fragged" assistant text)
+            self._reconnect(worker.chunk_received, self._on_chat_chunk_received)
+            self._reconnect(worker.progress_updated, self._on_chat_progress_updated)
+            self._reconnect(worker.finished, self._on_chat_streaming_finished)
+            self._reconnect(worker.error, self._on_chat_streaming_error)
+            self._reconnect(
+                worker.tool_permission_requested,
+                self._on_tool_permission_requested,
             )
 
-            # Start streaming
-            worker.start_streaming()
+            # Run on the worker QThread — never call start_streaming() directly
+            if not self._queue_worker_start(thread, worker, "start_streaming"):
+                logger.error(
+                    "[ID:TS007A] Failed to queue start_streaming onto worker thread")
+                return False
 
             logger.debug(
-                f"[ID:TS007] Chat streaming started with thread: {thread.objectName()}")
+                f"[ID:TS007] Chat streaming queued on thread: {thread.objectName()}")
             return True
 
         except Exception as e:
@@ -299,6 +296,69 @@ class ThreadingService(QObject):
             logger.error(f"[ID:TS011] Error stopping chat streaming: {e}")
             logger.error(traceback.format_exc())
 
+    def _queue_worker_start(self, thread, worker, slot_name: str) -> bool:
+        """Ensure the QThread is running and invoke a @Slot start method on it."""
+        try:
+            if thread is None or worker is None:
+                return False
+            if not thread.isRunning():
+                thread.start()
+                for _ in range(50):
+                    if thread.isRunning():
+                        break
+                    time.sleep(0.01)
+            if not thread.isRunning():
+                logger.error(
+                    f"[ID:TS_QUEUE] Thread not running; cannot queue '{slot_name}'")
+                return False
+
+            ok = QMetaObject.invokeMethod(
+                worker,
+                slot_name,
+                Qt.ConnectionType.QueuedConnection,
+            )
+            if not ok:
+                logger.error(
+                    f"[ID:TS_QUEUE] invokeMethod('{slot_name}') returned False")
+            return bool(ok)
+        except Exception as e:
+            logger.error(f"[ID:TS_QUEUE] Error queueing '{slot_name}': {e}")
+            logger.error(traceback.format_exc())
+            return False
+
+    def _reconnect(self, signal, slot):
+        """Connect signal→slot once (drop prior links so pooled workers don't double-fire)."""
+        try:
+            signal.disconnect(slot)
+        except (TypeError, RuntimeError):
+            pass
+        signal.connect(slot, Qt.ConnectionType.QueuedConnection)
+
+    def _ensure_deferred_pool(self, pool_name: str) -> bool:
+        """Create a deferred thread pool on first use."""
+        if pool_name in getattr(self, '_initialized_deferred_pools', set()):
+            return True
+        specs = getattr(self, '_deferred_pool_specs', {}).get(pool_name)
+        if not specs:
+            # Pool may have been created eagerly in older init paths
+            return True
+        if self.persistent_thread_pool is None:
+            return False
+        ok = self.persistent_thread_pool.initialize_pool(
+            pool_name,
+            specs['worker_class'],
+            size=specs['size'],
+            max_wait_time=specs['max_wait_time'],
+            idle_timeout=specs['idle_timeout'],
+        )
+        if ok:
+            self._initialized_deferred_pools.add(pool_name)
+            logger.info(
+                f"[ID:TS003A] Deferred pool '{pool_name}' initialized on demand",
+                print_to_terminal=True,
+            )
+        return ok
+
     def start_audio_streaming(self, audio_source: str, sample_rate: int = 16000,
                               chunk_size: int = 1024) -> bool:
         """Start audio streaming using persistent thread pool."""
@@ -308,6 +368,10 @@ class ThreadingService(QObject):
 
             # Stop any existing audio streaming
             self.stop_audio_streaming()
+
+            if not self._ensure_deferred_pool('audio_streaming'):
+                logger.error("[ID:TS013A] Failed to init audio_streaming pool")
+                return False
 
             # Get thread from persistent pool
             thread = self.persistent_thread_pool.get_thread(
@@ -327,22 +391,16 @@ class ThreadingService(QObject):
                 chunk_size=chunk_size
             )
 
-            # Connect signals
-            worker.chunk_received.connect(
-                self._on_audio_chunk_received, Qt.ConnectionType.QueuedConnection
-            )
-            worker.finished.connect(
-                self._on_audio_streaming_finished, Qt.ConnectionType.QueuedConnection
-            )
-            worker.error.connect(
-                self._on_audio_streaming_error, Qt.ConnectionType.QueuedConnection
-            )
+            self._reconnect(worker.chunk_received, self._on_audio_chunk_received)
+            self._reconnect(worker.finished, self._on_audio_streaming_finished)
+            self._reconnect(worker.error, self._on_audio_streaming_error)
 
-            # Start streaming
-            worker.start_audio_streaming()
+            if not self._queue_worker_start(thread, worker, "start_audio_streaming"):
+                logger.error("[ID:TS014A] Failed to queue start_audio_streaming")
+                return False
 
             logger.debug(
-                f"[ID:TS014] Audio streaming started with thread: {thread.objectName()}")
+                f"[ID:TS014] Audio streaming queued on thread: {thread.objectName()}")
             return True
 
         except Exception as e:
@@ -380,6 +438,10 @@ class ThreadingService(QObject):
             # Stop any existing monitoring
             self.stop_monitoring()
 
+            if not self._ensure_deferred_pool('monitoring'):
+                logger.error("[ID:TS019A] Failed to init monitoring pool")
+                return False
+
             # Get thread from persistent pool
             thread = self.persistent_thread_pool.get_thread(
                 'monitoring', timeout=5.0)
@@ -397,25 +459,17 @@ class ThreadingService(QObject):
                 alert_threshold=alert_threshold
             )
 
-            # Connect signals
-            worker.resource_updated.connect(
-                self._on_resource_updated, Qt.ConnectionType.QueuedConnection
-            )
-            worker.alert_triggered.connect(
-                self._on_alert_triggered, Qt.ConnectionType.QueuedConnection
-            )
-            worker.finished.connect(
-                self._on_monitoring_finished, Qt.ConnectionType.QueuedConnection
-            )
-            worker.error.connect(
-                self._on_monitoring_error, Qt.ConnectionType.QueuedConnection
-            )
+            self._reconnect(worker.resource_updated, self._on_resource_updated)
+            self._reconnect(worker.alert_triggered, self._on_alert_triggered)
+            self._reconnect(worker.finished, self._on_monitoring_finished)
+            self._reconnect(worker.error, self._on_monitoring_error)
 
-            # Start monitoring
-            worker.start_monitoring()
+            if not self._queue_worker_start(thread, worker, "start_monitoring"):
+                logger.error("[ID:TS021A] Failed to queue start_monitoring")
+                return False
 
             logger.debug(
-                f"[ID:TS021] Monitoring started with thread: {thread.objectName()}")
+                f"[ID:TS021] Monitoring queued on thread: {thread.objectName()}")
             return True
 
         except Exception as e:
@@ -468,6 +522,10 @@ class ThreadingService(QObject):
             # Stop any existing voice processing
             self.stop_voice_processing()
 
+            if not self._ensure_deferred_pool('voice_processing'):
+                logger.error("[ID:TS026B] Failed to init voice_processing pool")
+                return False
+
             # Get thread from persistent pool
             thread = self.persistent_thread_pool.get_thread(
                 'voice_processing', timeout=15.0)
@@ -485,57 +543,29 @@ class ThreadingService(QObject):
                 **kwargs
             )
 
-            # Connect signals with QueuedConnection for thread safety
-            worker.voice_input_received.connect(
-                self._on_voice_input_received, Qt.ConnectionType.QueuedConnection
-            )
-            worker.voice_input_error.connect(
-                self._on_voice_input_error, Qt.ConnectionType.QueuedConnection
-            )
-            worker.tts_started.connect(
-                self._on_tts_started, Qt.ConnectionType.QueuedConnection
-            )
-            worker.tts_finished.connect(
-                self._on_tts_finished, Qt.ConnectionType.QueuedConnection
-            )
-            worker.tts_error.connect(
-                self._on_tts_error, Qt.ConnectionType.QueuedConnection
-            )
-            worker.recording_started.connect(
-                self._on_recording_started, Qt.ConnectionType.QueuedConnection
-            )
-            worker.recording_stopped.connect(
-                self._on_recording_stopped, Qt.ConnectionType.QueuedConnection
-            )
-            worker.recording_error.connect(
-                self._on_recording_error, Qt.ConnectionType.QueuedConnection
-            )
-            worker.audio_level_changed.connect(
-                self._on_audio_level_changed, Qt.ConnectionType.QueuedConnection
-            )
-            worker.eq_bars_changed.connect(
-                self._on_eq_bars_changed, Qt.ConnectionType.QueuedConnection
-            )
-            worker.user_interrupted.connect(
-                self._on_user_interrupted, Qt.ConnectionType.QueuedConnection
-            )
-            worker.request_cancelled.connect(
-                self._on_request_cancelled, Qt.ConnectionType.QueuedConnection
-            )
-            worker.finished.connect(
-                self._on_voice_processing_finished, Qt.ConnectionType.QueuedConnection
-            )
-            worker.error.connect(
-                self._on_voice_processing_error, Qt.ConnectionType.QueuedConnection
-            )
+            self._reconnect(worker.voice_input_received, self._on_voice_input_received)
+            self._reconnect(worker.voice_input_error, self._on_voice_input_error)
+            self._reconnect(worker.tts_started, self._on_tts_started)
+            self._reconnect(worker.tts_finished, self._on_tts_finished)
+            self._reconnect(worker.tts_error, self._on_tts_error)
+            self._reconnect(worker.recording_started, self._on_recording_started)
+            self._reconnect(worker.recording_stopped, self._on_recording_stopped)
+            self._reconnect(worker.recording_error, self._on_recording_error)
+            self._reconnect(worker.audio_level_changed, self._on_audio_level_changed)
+            self._reconnect(worker.eq_bars_changed, self._on_eq_bars_changed)
+            self._reconnect(worker.user_interrupted, self._on_user_interrupted)
+            self._reconnect(worker.request_cancelled, self._on_request_cancelled)
+            self._reconnect(worker.finished, self._on_voice_processing_finished)
+            self._reconnect(worker.error, self._on_voice_processing_error)
 
-            # Start voice processing
-            print(f"[THREADING SERVICE] 🎤 Starting voice processing with operation: {operation_type}")
-            worker.start_voice_processing()
+            print(f"[THREADING SERVICE] 🎤 Queueing voice processing: {operation_type}")
+            if not self._queue_worker_start(thread, worker, "start_voice_processing"):
+                logger.error("[ID:TS028A] Failed to queue start_voice_processing")
+                return False
 
             logger.debug(
-                f"[ID:TS028] Voice processing started with thread: {thread.objectName()}")
-            print(f"[THREADING SERVICE] ✅ Voice processing started successfully")
+                f"[ID:TS028] Voice processing queued on thread: {thread.objectName()}")
+            print(f"[THREADING SERVICE] ✅ Voice processing queued successfully")
             return True
 
         except Exception as e:
@@ -593,6 +623,17 @@ class ThreadingService(QObject):
             self.progress_updated.emit(progress)
         except Exception as e:
             logger.error(f"[ID:TS027] Error handling chat progress: {e}")
+
+    def _on_tool_permission_requested(self, request):
+        """Forward filesystem tool permission prompts to the UI thread."""
+        try:
+            self.tool_permission_requested.emit(request)
+        except Exception as e:
+            logger.error(f"[ID:TS027A] Error forwarding tool permission request: {e}")
+            try:
+                request.resolve(False, remember=False, resolution="deny")
+            except Exception:
+                pass
 
     def _on_chat_streaming_finished(self):
         """Handle chat streaming finished from persistent thread."""

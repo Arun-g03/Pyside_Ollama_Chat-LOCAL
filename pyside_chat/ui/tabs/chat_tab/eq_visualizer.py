@@ -7,11 +7,6 @@ import logging
 import random
 from typing import Dict, Optional
 
-# Import EQ visualizer components
-from pyside_chat.ui.visualizers.widgets.circle_eq_widget import CircleEQWidget
-from pyside_chat.ui.visualizers.widgets.bar_eq_widget import BarEQWidget
-from pyside_chat.ui.visualizers.widgets.circular_net_eq_widget import CircularNetEQWidget
-from pyside_chat.ui.visualizers.widgets.circular_gradient_eq_widget import CircularGradientEQWidget
 from pyside_chat.core.logging.logger import CustomLogger
 
 logger = CustomLogger.get_logger(__name__)
@@ -27,30 +22,32 @@ class EQVisualizer(QObject):
         super().__init__(parent)
         self.parent = parent
 
-        # Initialize EQ visualizer widgets
+        # EQ widgets created on first use (not at chat-tab startup)
         self.eq_widgets = {}
+        self._eq_widgets_ready = False
         self.current_eq_widget = None
         self.eq_visualizer_mode = "None"
         # Store the original chat display when switching to EQ
         self.stored_chat_display = None
 
-        self.setup_eq_visualizers()
-
     def setup_eq_visualizers(self):
-        """Initialize EQ visualizer widgets"""
-        # Create EQ widgets
+        """Initialize EQ visualizer widgets (lazy — call before first switch)."""
+        if self._eq_widgets_ready:
+            return
+        from pyside_chat.ui.visualizers.widgets.circle_eq_widget import CircleEQWidget
+        from pyside_chat.ui.visualizers.widgets.bar_eq_widget import BarEQWidget
+        from pyside_chat.ui.visualizers.widgets.circular_net_eq_widget import CircularNetEQWidget
+        from pyside_chat.ui.visualizers.widgets.circular_gradient_eq_widget import CircularGradientEQWidget
+
         self.eq_widgets = {
             "Circle EQ": CircleEQWidget(),
             "Bar EQ": BarEQWidget(),
-            "Waveform EQ": CircularNetEQWidget(),  # Use CircularNetEQWidget for Waveform EQ
-            # Use CircularGradientEQWidget for Waveform Gradient
+            "Waveform EQ": CircularNetEQWidget(),
             "Waveform Gradient": CircularGradientEQWidget(),
-            # Use CircularGradientEQWidget for Waveform Blue Gradient
-            "Waveform Blue Gradient": CircularGradientEQWidget()
+            "Waveform Blue Gradient": CircularGradientEQWidget(),
         }
-
-        # Set initial EQ visualizer mode
-        self.eq_visualizer_mode = "None"
+        self._eq_widgets_ready = True
+        logger.debug("[EQ DEBUG] EQ visualizer widgets created on demand")
 
     def switch_to_eq_visualizer(self, chat_display, voice_mode: bool):
         """Switch the chat display to EQ visualizer mode"""
@@ -70,6 +67,8 @@ class EQVisualizer(QObject):
                 return
                 
             logger.debug(f"[EQ DEBUG] Proceeding with EQ switch - voice_mode: {voice_mode}, eq_visualizer_mode: {self.eq_visualizer_mode}")
+
+            self.setup_eq_visualizers()
 
             # Get the current EQ widget
             if self.eq_visualizer_mode in self.eq_widgets:
@@ -462,4 +461,12 @@ class EQVisualizer(QObject):
 
     def get_available_eq_modes(self) -> list:
         """Get list of available EQ visualizer modes"""
+        if not self._eq_widgets_ready:
+            return [
+                "Circle EQ",
+                "Bar EQ",
+                "Waveform EQ",
+                "Waveform Gradient",
+                "Waveform Blue Gradient",
+            ]
         return list(self.eq_widgets.keys())

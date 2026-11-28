@@ -109,13 +109,17 @@ class MessageFormatter:
                 # Fallback to text lexer if no language detected
                 lexer = get_lexer_by_name('text')
 
-            # Use Pygments to apply syntax highlighting with better styling
+            # Fragment only (not a full HTML document) so it embeds in chat bubbles
             formatter = HtmlFormatter(
                 style="monokai",
-                full=True,
+                full=False,
                 noclasses=True,
-                nobackground=True,  # Don't add background to individual tokens
-                prestyles="margin: 0; padding: 0; font-family: 'Consolas', 'Monaco', 'Courier New', monospace; font-size: 13px; line-height: 1.4;"
+                nobackground=True,
+                prestyles=(
+                    "margin: 0; padding: 0; "
+                    "font-family: 'Consolas', 'Monaco', 'Courier New', monospace; "
+                    "font-size: 13px; line-height: 1.4;"
+                ),
             )
             highlighted_code = highlight(message, lexer, formatter)
 
@@ -199,70 +203,110 @@ class MessageFormatter:
         return protected_message, code_blocks
 
     @staticmethod
+    def _extract_fenced_code_blocks(message: str):
+        """Pull ``` fenced blocks out, highlight them, leave placeholders."""
+        blocks = []
+
+        def _replace(match):
+            language = (match.group(1) or "").strip() or None
+            code = (match.group(2) or "").strip("\n")
+            highlighted = MessageFormatter.syntax_highlight_code(code, language)
+            language_label = ""
+            if language:
+                language_label = (
+                    f'<div style="background-color: #1e1e1e; color: #dcdcdc; '
+                    f'padding: 5px 10px; border-bottom: 1px solid #444; '
+                    f'font-family: monospace; font-size: 11px; '
+                    f'text-transform: uppercase;">{escape(language)}</div>'
+                )
+            html = (
+                f'<div style="background-color: #2d2d2d; border-radius: 5px; '
+                f'overflow: hidden; margin: 10px 0; border: 1px solid #444;">'
+                f'{language_label}'
+                f'<div style="padding: 10px; color: #dcdcdc; '
+                f'font-family: Consolas, Monaco, monospace; font-size: 13px; '
+                f'line-height: 1.4; overflow-x: auto;">{highlighted}</div>'
+                f'</div>'
+            )
+            token = f"MDCODEBLOCK{len(blocks)}ENDMD"
+            blocks.append((token, html))
+            return f"\n\n{token}\n\n"
+
+        pattern = re.compile(r"```(\w+)?\n?(.*?)```", re.DOTALL)
+        return pattern.sub(_replace, message), blocks
+
+    @staticmethod
+    def _style_markdown_html(html: str) -> str:
+        """Apply dark-theme inline styles Qt can render in chat bubbles."""
+        c = MessageFormatter.COLORS
+        replacements = [
+            (r"<h1>", f'<h1 style="font-size:22px;font-weight:700;color:{c["header_primary"]};margin:10px 0 4px 0;padding-bottom:4px;border-bottom:2px solid {c["border_light"]};">'),
+            (r"<h2>", f'<h2 style="font-size:18px;font-weight:700;color:{c["header_primary"]};margin:8px 0 4px 0;">'),
+            (r"<h3>", f'<h3 style="font-size:16px;font-weight:700;color:{c["header_secondary"]};margin:8px 0 3px 0;">'),
+            (r"<h4>", f'<h4 style="font-size:14px;font-weight:700;color:{c["header_secondary"]};margin:6px 0 3px 0;">'),
+            (r"<p>", f'<p style="margin:3px 0;line-height:1.45;color:{c["ai_text"]};">'),
+            (r"<ul>", f'<ul style="margin:4px 0 4px 2px;padding-left:20px;color:{c["ai_text"]};">'),
+            (r"<ol>", f'<ol style="margin:4px 0 4px 2px;padding-left:20px;color:{c["ai_text"]};">'),
+            (r"<li>", f'<li style="margin:1px 0;line-height:1.4;">'),
+            (r"<blockquote>", f'<blockquote style="margin:6px 0;padding:4px 10px;border-left:3px solid {c["border_light"]};color:#b0b8c4;background:#2a2a2a;">'),
+            (r"<hr\s*/?>", f'<hr style="border:none;border-top:1px solid {c["border"]};margin:8px 0;">'),
+            (r"<strong>", f'<strong style="color:{c["bold_text"]};font-weight:600;">'),
+            (r"<em>", f'<em style="color:{c["italic_text"]};font-style:italic;">'),
+            (r"<a ", f'<a style="color:{c["link_color"]};text-decoration:underline;" '),
+            (r"<code>", f'<code style="background-color:{c["inline_code_bg"]};color:{c["inline_code_text"]};padding:1px 5px;border-radius:3px;font-family:Consolas,Monaco,monospace;font-size:12px;">'),
+            (r"<table>", '<table style="border-collapse:collapse;margin:10px 0;width:100%;font-size:13px;">'),
+            (r"<th>", f'<th style="border:1px solid {c["border"]};padding:6px 8px;background:#2a2a2a;text-align:left;">'),
+            (r"<td>", f'<td style="border:1px solid {c["border"]};padding:6px 8px;">'),
+        ]
+        for pattern, repl in replacements:
+            html = re.sub(pattern, repl, html, flags=re.IGNORECASE)
+        return html
+
+    @staticmethod
     def format_markdown(message: str) -> str:
         """
-        Enhanced markdown formatting for better AI output presentation.
-        Handles headers, lists, emphasis, and other markdown elements.
+        Convert Markdown to styled HTML for chat bubbles.
+        Uses the markdown package when available; falls back to light regex.
         """
-        # First, identify and protect code blocks
-        protected_message, code_blocks = MessageFormatter._protect_code_blocks(
-            message)
+        if not message:
+            return ""
 
-        # Convert literal \n characters to actual newlines for proper line breaks
-        # Handle both single and double escaped newlines
-        protected_message = protected_message.replace(
-            '\\\\n', '\\n')  # Handle double escaped
-        protected_message = protected_message.replace(
-            '\\n', '\n')     # Handle single escaped
+        text = message.replace("\\\\n", "\\n").replace("\\n", "\n")
+        text = MessageFormatter._cleanup_malformed_markdown(text)
+        text, fenced_blocks = MessageFormatter._extract_fenced_code_blocks(text)
 
-        # Clean up malformed markdown before processing
-        protected_message = MessageFormatter._cleanup_malformed_markdown(protected_message)
+        try:
+            import markdown
 
-        # Clean up excessive horizontal rules and separators
-        protected_message = re.sub(
-            r'---\s*---\s*---', '---', protected_message)
-        protected_message = re.sub(r'---\s*###', '###', protected_message)
+            html = markdown.markdown(
+                text,
+                extensions=[
+                    "tables",
+                    "nl2br",
+                    "sane_lists",
+                    "smarty",
+                    "fenced_code",
+                ],
+                output_format="html5",
+            )
+        except Exception as e:
+            logger.debug(f"markdown package failed, using fallback: {e}")
+            # Lightweight fallback
+            html = escape(text).replace("\n\n", "</p><p>").replace("\n", "<br>")
+            html = f"<p>{html}</p>"
+            html = re.sub(
+                r"\*\*(.+?)\*\*",
+                r"<strong>\1</strong>",
+                html,
+            )
+            html = re.sub(r"`([^`]+)`", r"<code>\1</code>", html)
 
-        # Format headers with consistent styling using local colors
-        protected_message = re.sub(
-            r'^###\s+(.+)$', f'<h3 style="font-size: 18px; font-weight: bold; color: {MessageFormatter.COLORS["header_secondary"]}; margin: 20px 0 10px 0; padding: 8px 0; border-bottom: 1px solid {MessageFormatter.COLORS["border"]};">\\1</h3>', protected_message, flags=re.MULTILINE)
-        protected_message = re.sub(
-            r'^##\s+(.+)$', f'<h2 style="font-size: 20px; font-weight: bold; color: {MessageFormatter.COLORS["header_primary"]}; margin: 25px 0 15px 0; padding: 10px 0; border-bottom: 2px solid {MessageFormatter.COLORS["border_light"]};">\\1</h2>', protected_message, flags=re.MULTILINE)
-        protected_message = re.sub(
-            r'^#\s+(.+)$', f'<h1 style="font-size: 24px; font-weight: bold; color: {MessageFormatter.COLORS["header_primary"]}; margin: 30px 0 20px 0; padding: 12px 0; border-bottom: 3px solid {MessageFormatter.COLORS["border_dark"]};">\\1</h1>', protected_message, flags=re.MULTILINE)
+        for token, block_html in fenced_blocks:
+            # markdown may wrap the placeholder in <p>
+            html = html.replace(f"<p>{token}</p>", block_html)
+            html = html.replace(token, block_html)
 
-        # Format horizontal rules
-        protected_message = re.sub(
-            r'^---$', f'<hr style="border: none; border-top: 1px solid {MessageFormatter.COLORS["border"]}; margin: 20px 0;">', protected_message, flags=re.MULTILINE)
-
-        # Format bold text first (before list processing)
-        protected_message = re.sub(
-            r'\*\*(.+?)\*\*', f'<strong style="color: {MessageFormatter.COLORS["bold_text"]}; font-weight: 600;">\\1</strong>', protected_message)
-
-        # Format italic text
-        protected_message = re.sub(
-            r'\*(.+?)\*', f'<em style="color: {MessageFormatter.COLORS["italic_text"]}; font-style: italic;">\\1</em>', protected_message)
-
-        # Process lists (both ordered and unordered) after bold/italic formatting but before newline conversion
-        protected_message = MessageFormatter._format_lists(protected_message)
-
-        # Convert actual newlines to HTML line breaks for proper display (after list processing)
-        protected_message = protected_message.replace('\n', '<br>')
-
-        # Format inline code using local styling
-        protected_message = re.sub(
-            r'`([^`]+)`', lambda m: f'<code style="background-color: {MessageFormatter.COLORS["inline_code_bg"]}; color: {MessageFormatter.COLORS["inline_code_text"]}; padding: 2px 4px; border-radius: 3px; font-family: \'Consolas\', \'Monaco\', \'Courier New\', monospace; font-size: 12px;">{m.group(1)}</code>', protected_message)
-
-        # Add paragraph spacing for better readability
-        protected_message = re.sub(
-            r'\n\n+', '</p><p style="margin: 12px 0; line-height: 1.6;">', protected_message)
-        protected_message = '<p style="margin: 12px 0; line-height: 1.6;">' + \
-            protected_message + '</p>'
-
-        # Clean up empty paragraphs
-        protected_message = re.sub(r'<p[^>]*>\s*</p>', '', protected_message)
-
-        return protected_message
+        return MessageFormatter._style_markdown_html(html)
 
     @staticmethod
     def _format_lists(message: str) -> str:
@@ -449,17 +493,17 @@ class MessageFormatter:
             pass
         else:  # AI Assistant (dynamic name from personality)
             if is_code:
-                # For explicit code messages, apply syntax highlighting
-                message = MessageFormatter.syntax_highlight_code(message)
-                # Wrap in code block styling
-                message = f'<div style="background-color: #2d2d2d; border-radius: 5px; overflow: hidden; margin: 10px 0; border: 1px solid #444;"><div style="padding: 10px; color: #dcdcdc; font-family: \'Consolas\', \'Monaco\', \'Courier New\', monospace; font-size: 13px; line-height: 1.4; overflow-x: auto;">{message}</div></div>'
+                highlighted = MessageFormatter.syntax_highlight_code(message)
+                message = (
+                    f'<div style="background-color: #2d2d2d; border-radius: 5px; '
+                    f'overflow: hidden; margin: 10px 0; border: 1px solid #444;">'
+                    f'<div style="padding: 10px; color: #dcdcdc; '
+                    f'font-family: Consolas, Monaco, monospace; font-size: 13px; '
+                    f'line-height: 1.4; overflow-x: auto;">{highlighted}</div></div>'
+                )
             else:
-                # For regular assistant messages, apply enhanced markdown formatting first
+                # Real Markdown → HTML (includes fenced code highlighting)
                 message = MessageFormatter.format_markdown(message)
-                # Then detect and format code blocks
-                message = MessageFormatter.detect_and_format_code(message)
-                # Don't escape HTML tags for AI messages - we want to render them
-                # The HTML we create should be preserved, not escaped
 
         return message
 
