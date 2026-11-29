@@ -118,7 +118,10 @@ class VoiceControls(QObject):
                 "recording_timeout": 10.0,
                 "silence_duration": 2.0,
                 "silence_threshold": 0.005,
-                "eq_visualizer": "None"  # Default to no EQ visualizer
+                "mic_sensitivity": 1.0,
+                "eq_visualizer": "None",  # Default to no EQ visualizer
+                "allow_interruptions": True,
+                "interruption_threshold": 0.5,
             }
 
         # Initialize voice service
@@ -771,30 +774,28 @@ class VoiceControls(QObject):
                 self._start_continuous_voice_mode()
 
             else:
-                # Stop voice mode with proper cleanup
+                # Stop voice mode with proper cleanup.
+                # Flush the current take through STT→chat WHILE voice_mode is
+                # still True — otherwise the transcription is ignored.
                 logger.debug("Stopping voice mode")
-                self.voice_mode = False
-                self._reset_voice_button()
-
-                # Clean up voice service state
                 try:
                     if self.voice_service:
-                        # Disable continuous voice mode
-                        self.voice_service.set_continuous_voice_mode(False)
-
-                        # Stop any remaining operations
-                        if self.voice_service.is_recording:
-                            self.voice_service.stop_voice_input()
+                        self._accepting_final_take = True
+                        # Process pending / in-progress recording first
+                        self.voice_service.stop_voice_input()
                         if self.voice_service.is_playing_tts:
                             self.voice_service.stop_tts()
-
-                        logger.debug("Voice service operations stopped successfully")
-
+                        self.voice_service.set_continuous_voice_mode(False)
+                        logger.debug(
+                            "Voice service operations stopped successfully")
                 except Exception as e:
                     logger.error(f"Error stopping voice processes: {e}")
-
-                self.voice_mode_changed.emit(False)
-                logger.debug("Voice mode stopped successfully")
+                finally:
+                    self._accepting_final_take = False
+                    self.voice_mode = False
+                    self._reset_voice_button()
+                    self.voice_mode_changed.emit(False)
+                    logger.debug("Voice mode stopped successfully")
 
         except Exception as e:
             logger.error(f"Error in toggle_voice_mode: {e}")
@@ -877,7 +878,17 @@ class VoiceControls(QObject):
             logger.debug(
                 f"Voice controls received voice input: '{text}'", print_to_terminal=True)
 
-            if not self.voice_mode:
+            continuous = False
+            try:
+                continuous = bool(
+                    self.voice_service
+                    and self.voice_service.is_continuous_voice_mode()
+                )
+            except Exception:
+                continuous = False
+            accepting_final = bool(getattr(self, "_accepting_final_take", False))
+
+            if not self.voice_mode and not continuous and not accepting_final:
                 print(f"[DEBUG] Voice mode is False, ignoring voice input")
                 logger.debug(
                     "Voice mode is False, ignoring voice input", print_to_terminal=True)
@@ -1888,17 +1899,8 @@ class VoiceControls(QObject):
                 f"Recording error handler traceback: {traceback.format_exc()}")
 
     def _on_audio_level_changed(self, level: float):
-        """Handle audio level changes with comprehensive error handling"""
-        try:
-            # Update audio level display with error handling
-            try:
-                if hasattr(self, 'audio_level_label'):
-                    self.audio_level_label.setText(f"Level: {level:.2f}")
-            except Exception as e:
-                logger.error(f"Error updating audio level display: {e}")
-
-        except Exception as e:
-            logger.error(f"Error in _on_audio_level_changed: {e}")
+        """Forward live mic levels to the meter / EQ / interruption path."""
+        self.on_audio_level_changed(level)
 
     def _should_check_for_interruption(self, audio_level: float) -> bool:
         """Check if we should monitor for user interruption"""
@@ -2000,17 +2002,8 @@ class VoiceControls(QObject):
                 f"Failed to restart voice input after interruption: {e}")
 
     def _on_eq_bars_changed(self, bars: list):
-        """Handle EQ bars changes with comprehensive error handling"""
-        try:
-            # Update EQ visualizer with error handling
-            try:
-                if hasattr(self, 'eq_visualizer') and self.eq_visualizer:
-                    self.eq_visualizer.update_bars(bars)
-            except Exception as e:
-                logger.error(f"Error updating EQ visualizer: {e}")
-
-        except Exception as e:
-            logger.error(f"Error in _on_eq_bars_changed: {e}")
+        """Forward EQ bars to the parent / visualizer path."""
+        self.on_eq_bars_changed(bars)
 
     def _on_voice_status_changed(self, status: str):
         """Handle voice status changes with comprehensive error handling"""

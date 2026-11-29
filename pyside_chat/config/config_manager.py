@@ -42,10 +42,16 @@ class ConfigManager:
                 "recording_timeout": 10.0,
                 "silence_duration": 2.0,
                 "silence_threshold": 0.005,
+                "mic_sensitivity": 1.0,
                 "coqui_model": "tts_models/en/vctk/vits",
                 "coqui_speaker": "ED",
+                "openvoice_emotion": "dynamic",
+                "openvoice_voice_gender": "male",
+                "openvoice_voice_lock": True,
                 "eq_visualizer": "None",
-                "tts_streaming": True
+                "tts_streaming": True,
+                "allow_interruptions": True,
+                "interruption_threshold": 0.5
             },
             "filesystem_tools": {
                 "enabled": True,
@@ -279,10 +285,13 @@ class ConfigManager:
             "recording_timeout": 10.0,
             "silence_duration": 2.0,
             "silence_threshold": 0.005,
+            "mic_sensitivity": 1.0,
             "coqui_model": "tts_models/en/vctk/vits",
             "coqui_speaker": "ED",
             "eq_visualizer": "None",
-            "tts_streaming": True
+            "tts_streaming": True,
+            "allow_interruptions": True,
+            "interruption_threshold": 0.5
         })
 
     def set_voice_settings(self, settings: Dict[str, Any]) -> bool:

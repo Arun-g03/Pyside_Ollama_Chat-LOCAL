@@ -170,78 +170,81 @@ class CoquiTTSService(QObject):
     def _load_default_model(self):
         """Load the default TTS model"""
         try:
+            # Repair half-downloaded zip caches (common Coqui Windows failure)
+            self._repair_incomplete_tts_caches()
+
             # First, try to use actually downloaded models
             downloaded_models = self.get_downloaded_models()
             print(f"[TTS] 📦 Downloaded models available: {downloaded_models}")
-            
+
             # Filter out vocoder models
-            tts_models = [m for m in downloaded_models if not m.startswith("vocoder_models/")]
-            
-            # Priority order for models to try
-            preferred_models = [
-                "tts_models/en/vctk/vits",  # Multi-speaker, good quality
-                "tts_models/en/ljspeech/glow-tts",  # Fast, good quality
-                "tts_models/en/ljspeech/tacotron2-DDC",  # Standard
-                "tts_models/en/ljspeech/tacotron2-DDC_ph",  # Variant
-                "tts_models/en/ljspeech/tacotron2-DCA",  # Another variant
+            tts_models = [
+                m for m in downloaded_models if not m.startswith("vocoder_models/")
             ]
-            
-            # Build list: preferred models that are downloaded, then other downloaded models
+
+            # Prefer end-to-end models (no separate vocoder). Tacotron+vocoder
+            # pairs often break when the vocoder zip wasn't extracted.
+            preferred_models = [
+                "tts_models/en/vctk/vits",
+                "tts_models/en/ljspeech/vits",
+                "tts_models/en/ljspeech/glow-tts",
+                "tts_models/en/ljspeech/speedy-speech",
+                "tts_models/en/ljspeech/tacotron2-DDC",
+                "tts_models/en/ljspeech/tacotron2-DCA",
+                # DDC_ph needs univnet; keep last — often fails on incomplete cache
+                "tts_models/en/ljspeech/tacotron2-DDC_ph",
+            ]
+
             models_to_try = []
             for model in preferred_models:
-                # Check for exact match or variant match
-                matching = [m for m in tts_models if model in m or m in model]
-                if matching:
-                    models_to_try.extend(matching)
-                elif model in tts_models:
+                # Exact match only — avoid tacotron2-DDC matching DDC_ph
+                if model in tts_models and model not in models_to_try:
                     models_to_try.append(model)
-            
-            # Add any remaining downloaded models not in preferred list
+
             for model in tts_models:
                 if model not in models_to_try:
                     models_to_try.append(model)
-            
-            # Fallback to default list if no downloaded models
+
             if not models_to_try:
                 models_to_try = [
-                    "tts_models/en/ljspeech/tacotron2-DDC",
+                    "tts_models/en/vctk/vits",
                     "tts_models/en/ljspeech/glow-tts",
-                    "tts_models/en/vctk/vits"
                 ]
-            
+
             print(f"[TTS] 🔄 Models to try (in order): {models_to_try}")
 
             for model_name in models_to_try:
                 try:
                     print(f"[TTS] 🔄 Attempting to load default model: {model_name}")
-                    # Use the new load_model method which includes caching
                     if self.load_model(model_name):
                         print(f"[TTS] ✅ Successfully loaded default model: {model_name}")
-                        logger.info(f"Loaded Coqui TTS model: {model_name}", print_to_terminal=True)
+                        logger.info(
+                            f"Loaded Coqui TTS model: {model_name}",
+                            print_to_terminal=True,
+                        )
                         self.model_loaded.emit(model_name)
                         return
-                    else:
-                        print(f"[TTS] ⚠️ load_model returned False for: {model_name}")
+                    print(f"[TTS] ⚠️ Skipping model (load failed): {model_name}")
                 except Exception as e:
                     error_msg = f"Failed to load model {model_name}: {e}"
-                    print(f"[TTS] ❌ {error_msg}")
+                    print(f"[TTS] ⚠️ {error_msg}")
                     logger.warning(error_msg, print_to_terminal=True)
-                    import traceback
-                    print(f"[TTS] Traceback:\n{traceback.format_exc()}")
                     continue
 
-            logger.warning("No Coqui TTS models could be loaded - TTS library is available but no model loaded yet")
-            # Don't set self.available = False here - the library is available, model can be loaded lazily
-            # Emit warning signal to notify other components
+            logger.warning(
+                "No Coqui TTS models could be loaded - TTS library is available but no model loaded yet"
+            )
             self.tts_error.emit(
-                "No TTS models loaded yet. Model will be loaded when TTS is needed.")
+                "No TTS models loaded yet. Model will be loaded when TTS is needed."
+            )
 
         except Exception as e:
-            logger.warning(f"Failed to load default model: {e} - TTS library is available but model loading failed")
-            # Don't set self.available = False here - the library is available, model can be loaded lazily
-            # Emit warning signal to notify other components
-            self.tts_error.emit(f"TTS model loading failed: {str(e)}. Model will be loaded when TTS is needed.")
-
+            logger.warning(
+                f"Failed to load default model: {e} - TTS library is available but model loading failed"
+            )
+            self.tts_error.emit(
+                f"TTS model loading failed: {str(e)}. Model will be loaded when TTS is needed."
+            )
     def _load_available_voices(self):
         """Load available voices for the current model"""
         try:
@@ -294,6 +297,63 @@ class CoquiTTSService(QObject):
 
     def _model_name_to_folder(self, model_name: str) -> str:
         return model_name.replace('/', '--')
+
+    def _repair_incomplete_tts_caches(self):
+        """Extract leftover .zip files, or remove corrupt ones so Coqui can re-download."""
+        import zipfile
+        import shutil
+
+        repaired = 0
+        removed = 0
+        for base_dir in self._get_tts_model_cache_dirs():
+            if not os.path.isdir(base_dir):
+                continue
+            for item in os.listdir(base_dir):
+                item_path = os.path.join(base_dir, item)
+                if not os.path.isdir(item_path):
+                    continue
+                try:
+                    files = os.listdir(item_path)
+                except OSError:
+                    continue
+                has_weights = any(f.endswith(".pth") for f in files)
+                zips = [f for f in files if f.lower().endswith(".zip")]
+                if has_weights:
+                    continue
+                if not zips:
+                    continue
+                for zip_name in zips:
+                    zip_path = os.path.join(item_path, zip_name)
+                    try:
+                        print(f"[TTS] 🔧 Extracting incomplete cache: {zip_path}")
+                        with zipfile.ZipFile(zip_path, "r") as zf:
+                            # Validate zip before extract
+                            bad = zf.testzip()
+                            if bad is not None:
+                                raise zipfile.BadZipFile(
+                                    f"Corrupt member: {bad}"
+                                )
+                            zf.extractall(item_path)
+                        repaired += 1
+                        logger.info(
+                            f"Repaired TTS cache by extracting {zip_path}",
+                            print_to_terminal=True,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"Corrupt/incomplete TTS zip {zip_path}: {e}. Removing so it can re-download.",
+                            print_to_terminal=True,
+                        )
+                        try:
+                            shutil.rmtree(item_path, ignore_errors=True)
+                            removed += 1
+                        except Exception:
+                            pass
+                        break
+        if repaired or removed:
+            print(
+                f"[TTS] 🔧 Cache repair: extracted={repaired}, removed_corrupt={removed}"
+            )
 
     def _is_model_fully_downloaded(self, model_name: str) -> bool:
         folder = self._model_name_to_folder(model_name)
@@ -994,15 +1054,29 @@ class CoquiTTSService(QObject):
                 
                 print(f"[TTS] 🔄 Loading new model: {model_name}")
                 logger.info(f"Loading new TTS model: {model_name}", print_to_terminal=True)
+                # Repair any half-extracted vocoder/model zips before Coqui looks for .pth
+                self._repair_incomplete_tts_caches()
                 try:
                     self.tts_model = TTS(model_name=model_name)
                     self.current_model = model_name
                     print((f"\033[32m[TTS] Model {model_name} instantiated successfully\033[0m"))
                 except Exception as e:
+                    err_text = str(e)
+                    incomplete = "Model file not found in the output path" in err_text
                     print((f"\033[31m[TTS] Error instantiating TTS model {model_name}: {e}\033[0m"))
-                    logger.error(f"Error instantiating TTS model {model_name}: {e}", print_to_terminal=True)
-                    import traceback
-                    print((f"\033[31m[TTS] Traceback:\n{traceback.format_exc()}\033[0m"))
+                    if incomplete:
+                        logger.warning(
+                            f"Incomplete Coqui cache for {model_name} (often a vocoder zip). "
+                            f"Try VITS instead, or delete the broken folder under AppData\\Local\\tts.",
+                            print_to_terminal=True,
+                        )
+                    else:
+                        logger.error(
+                            f"Error instantiating TTS model {model_name}: {e}",
+                            print_to_terminal=True,
+                        )
+                        import traceback
+                        print((f"\033[31m[TTS] Traceback:\n{traceback.format_exc()}\033[0m"))
                     raise  # Re-raise to be caught by outer exception handler
 
                 # Always try to get voices
@@ -1060,15 +1134,23 @@ class CoquiTTSService(QObject):
 
         except Exception as e:
             error_msg = f"Failed to load model {model_name}: {e}"
+            incomplete = "Model file not found in the output path" in str(e)
             print(f"[TTS] ❌ {error_msg}")
-            logger.error(error_msg, print_to_terminal=True)
-            import traceback
-            traceback_str = traceback.format_exc()
-            print(f"[TTS] Traceback:\n{traceback_str}")
-            logger.error(f"Traceback: {traceback_str}")
+            if incomplete:
+                logger.warning(error_msg, print_to_terminal=True)
+            else:
+                logger.error(error_msg, print_to_terminal=True)
+                import traceback
+                traceback_str = traceback.format_exc()
+                print(f"[TTS] Traceback:\n{traceback_str}")
+                logger.error(f"Traceback: {traceback_str}")
             self.tts_model = None
             self.available_voices = []
-            self.tts_error.emit(f"Failed to load TTS model {model_name}: {str(e)}")
+            # Don't spam UI error dialogs for expected skippable cache failures
+            if not incomplete:
+                self.tts_error.emit(
+                    f"Failed to load TTS model {model_name}: {str(e)}"
+                )
             return False
 
     def is_multi_speaker(self) -> bool:

@@ -134,14 +134,25 @@ class PersonalityService:
         """Get list of all available personality names"""
         return sorted(list(self.personalities.keys()))
 
+    @staticmethod
+    def _normalize_personality_key(name: str) -> str:
+        """Map UI display 'Folder → name' to stored key 'Folder.name'."""
+        if not name:
+            return name
+        if " → " in name:
+            return name.replace(" → ", ".")
+        return name
+
     def get_personality(self, name: str) -> Optional[Dict[str, Any]]:
         """Get personality by name"""
-        return self.personalities.get(name)
+        key = self._normalize_personality_key(name)
+        return self.personalities.get(key)
 
     def set_current_personality(self, name: str) -> bool:
         """Set the current active personality"""
-        if name in self.personalities:
-            self.current_personality = name
+        key = self._normalize_personality_key(name)
+        if key in self.personalities:
+            self.current_personality = key
             return True
         return False
 

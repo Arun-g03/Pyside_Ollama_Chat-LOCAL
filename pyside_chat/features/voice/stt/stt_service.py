@@ -115,6 +115,11 @@ class STTService(QObject):
         self.current_api = api_name
 
     def process_audio_file(self, audio_file_path: str):
+        """Transcribe a WAV file. Returns recognized text or None.
+
+        Always returns the text to the caller so VoiceService does not depend
+        solely on signal delivery (which was dropping results after stop).
+        """
         print(f"[DEBUG] STT processing audio file: {audio_file_path}")
         logger.debug(
             f"STT processing audio file: {audio_file_path}", print_to_terminal=True)
@@ -125,7 +130,7 @@ class STTService(QObject):
                 print(f"[DEBUG] Audio file does not exist: {audio_file_path}")
                 self.error_occurred.emit(
                     f"Audio file does not exist: {audio_file_path}")
-                return
+                return None
 
             wf = wave.open(audio_file_path, "rb")
             print(f"[DEBUG] Audio file opened successfully")
@@ -137,12 +142,14 @@ class STTService(QObject):
                     f"[DEBUG] Audio format check failed: channels={wf.getnchannels()}, width={wf.getsampwidth()}, rate={wf.getframerate()}")
                 self.error_occurred.emit(
                     "Audio file must be WAV format mono PCM 16kHz")
-                return
+                wf.close()
+                return None
 
             if not self.vosk_model:
                 print(f"[DEBUG] Vosk model is None")
                 self.error_occurred.emit("Vosk model not available")
-                return
+                wf.close()
+                return None
 
             print(f"[DEBUG] Creating KaldiRecognizer")
             from vosk import KaldiRecognizer
@@ -152,13 +159,13 @@ class STTService(QObject):
             print(f"[DEBUG] Processing audio frames with real-time detection...")
             frame_count = 0
             intermediate_results = []
-            
+
             while True:
                 data = wf.readframes(4000)
                 if len(data) == 0:
                     break
                 frame_count += 1
-                
+
                 if rec.AcceptWaveform(data):
                     # Get intermediate result
                     result = json.loads(rec.Result())
@@ -169,6 +176,7 @@ class STTService(QObject):
                             logger.debug(f"STT intermediate detection: '{intermediate_text}'", print_to_terminal=True)
                             intermediate_results.append(intermediate_text)
 
+            wf.close()
             print(f"[DEBUG] Processed {frame_count} frames")
             result = rec.FinalResult()
             print(f"[DEBUG] Final result: {result}")
@@ -177,22 +185,27 @@ class STTService(QObject):
             print(f"[DEBUG] STT final result: {text}")
             logger.debug(f"STT final result: {text}", print_to_terminal=True)
 
-            # If final result is empty but we have intermediate results, use the last intermediate result
+            # Prefer final; otherwise join partials (Vosk often empties FinalResult)
             if not text.strip() and intermediate_results:
-                text = intermediate_results[-1]  # Use the last intermediate result
-                print(f"[STT FIX] Using last intermediate result: '{text}'")
-                logger.info(f"Using last intermediate result: '{text}'", print_to_terminal=True)
+                text = " ".join(intermediate_results).strip()
+                print(f"[STT FIX] Using intermediate results: '{text}'")
+                logger.info(f"Using intermediate results: '{text}'", print_to_terminal=True)
 
             if text.strip():
-                # Print final detection result prominently
                 print(f"\n🎤 STT DETECTED: '{text}'\n")
                 logger.info(f"STT final detection: '{text}'", print_to_terminal=True)
-                self.text_received.emit(text)
-            else:
-                print(f"[DEBUG] No text recognized")
-                if intermediate_results:
-                    print(f"[STT INFO] Intermediate results found but no final text: {intermediate_results}")
-                self.error_occurred.emit("No speech detected")
+                # Keep signal for any other listeners; callers should use return value
+                try:
+                    self.text_received.emit(text)
+                except Exception as emit_err:
+                    print(f"[STT] text_received emit failed: {emit_err}")
+                return text.strip()
+
+            print(f"[DEBUG] No text recognized")
+            if intermediate_results:
+                print(f"[STT INFO] Intermediate results found but no final text: {intermediate_results}")
+            self.error_occurred.emit("No speech detected")
+            return None
 
         except Exception as e:
             print(f"[DEBUG] STT error: {e}")
@@ -200,3 +213,4 @@ class STTService(QObject):
             print(f"[DEBUG] STT error traceback: {traceback.format_exc()}")
             logger.error(f"STT error: {e}", print_to_terminal=True)
             self.error_occurred.emit(f"STT error: {e}")
+            return None

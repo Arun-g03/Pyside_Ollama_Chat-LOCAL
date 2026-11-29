@@ -39,6 +39,12 @@ edge-tts>=6.1.9                  # Microsoft Edge TTS (fast and natural)
 pyttsx3>=2.90                    # Local TTS engine
 TTS>=0.22.0                      # Coqui TTS (advanced local TTS)
 
+# OpenVoice V1 (optional emotional styles) — install separately if desired:
+#   pip install git+https://github.com/myshell-ai/OpenVoice.git --no-deps
+#   pip install eng_to_ipa inflect unidecode pypinyin cn2an langid wavmark
+# (Avoid full deps: faster-whisper/av often fails to build on Windows.)
+# Checkpoints download automatically on first use into models/openvoice/
+
 # Pin dependencies for TTS compatibility
 
 
@@ -57,11 +63,12 @@ scikit-learn                      # Machine learning library
 # =============================================================================
 # MACHINE LEARNING AND AI (GPU with CUDA 12.4)
 # =============================================================================
-# PyTorch GPU version with CUDA 12.4 support
---find-links https://download.pytorch.org/whl/cu121
-torch==2.2.2
-torchvision==0.17.2
-torchaudio==2.2.2
+# PyTorch GPU version with CUDA 12.4 support (RTX 40-series)
+# Install with: pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch>=2.2.2
+torchvision>=0.17.2
+torchaudio>=2.2.2
 
 # Hugging Face ecosystem (compatible versions)
 huggingface-hub==0.20.3          # Hugging Face Hub

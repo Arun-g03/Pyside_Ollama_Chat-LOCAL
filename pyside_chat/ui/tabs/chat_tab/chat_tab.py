@@ -18,6 +18,13 @@ from .input_controls import InputControls
 
 logger = CustomLogger.get_logger(__name__)
 
+
+class _VoiceWarmupBridge(QObject):
+    """Worker → UI signal bridge for async VoiceService warmup."""
+    finished = Signal()
+    failed = Signal(str)
+
+
 # Utility function for safe signal disconnection
 
 
@@ -543,6 +550,10 @@ class ChatTab(QWidget):
         try:
             if self.voice_controls and hasattr(self.voice_controls, 'audio_level_label'):
                 self.voice_controls.audio_level_label.setText(f"🎤 {status}")
+
+            status_l = (status or "").lower()
+            if status_l.startswith("ready") or status_l.startswith("error"):
+                self._set_voice_loading(False)
                 
             # When voice service becomes ready, ensure EQ visualizer is properly configured
             if status == "Ready" and self.voice_mode:
@@ -554,6 +565,23 @@ class ChatTab(QWidget):
                         self.chat_display.scroll_area, self.voice_mode)
         except Exception as e:
             logger.error(f"Failed to update voice status indicator: {e}")
+
+    def _set_voice_loading(self, loading: bool, message: str = "Loading voice…"):
+        """Show/hide voice-mode init throbber and lock the mode combo while loading."""
+        try:
+            if loading:
+                self.chat_display.show_voice_loading(message)
+                mode_combo = self.input_controls.get_ui_components().get("mode_combo")
+                if mode_combo is not None:
+                    mode_combo.setEnabled(False)
+                QApplication.processEvents()
+            else:
+                self.chat_display.hide_voice_loading()
+                mode_combo = self.input_controls.get_ui_components().get("mode_combo")
+                if mode_combo is not None:
+                    mode_combo.setEnabled(True)
+        except Exception as e:
+            logger.error(f"Failed to update voice loading indicator: {e}")
 
     def on_voice_mode_changed(self, voice_mode: bool):
         """Handle voice mode changes"""
@@ -589,6 +617,7 @@ class ChatTab(QWidget):
             f"[VOICE DEBUG] on_input_mode_changed called with mode: {mode}")
 
         if mode == "Chat":
+            self._set_voice_loading(False)
             # If voice controls are initialized and any voice process is running, stop it
             if self.voice_controls_initialized and self.voice_controls and self.voice_controls.voice_service:
                 try:
@@ -610,7 +639,114 @@ class ChatTab(QWidget):
             logger.debug("[VOICE DEBUG] Switched to Chat mode")
 
         elif mode == "Voice":
-            # Initialize voice controls if not already initialized
+            # Show throbber first; heavy VoiceService init runs off the UI
+            # thread so the wave animation keeps ticking.
+            needs_init = not (
+                self.voice_controls_initialized
+                and self.voice_controls
+                and self.voice_controls.is_voice_service_ready()
+            )
+            if needs_init:
+                self._set_voice_loading(True, "Loading voice…")
+                self._start_voice_warmup_async()
+            else:
+                self._finish_switch_to_voice()
+
+    def _ensure_voice_warmup_bridge(self):
+        """Signal bridge so a worker thread can notify the UI thread safely."""
+        if getattr(self, "_voice_warmup_bridge", None) is not None:
+            return
+        self._voice_warmup_bridge = _VoiceWarmupBridge(self)
+        self._voice_warmup_bridge.finished.connect(
+            self._on_voice_warmup_finished, Qt.ConnectionType.QueuedConnection)
+        self._voice_warmup_bridge.failed.connect(
+            self._on_voice_warmup_failed, Qt.ConnectionType.QueuedConnection)
+
+    def _start_voice_warmup_async(self):
+        """Warm VoiceService on a background thread so the overlay can animate."""
+        if getattr(self, "_voice_warmup_running", False):
+            return
+        self._voice_warmup_running = True
+        self._ensure_voice_warmup_bridge()
+
+        def _worker():
+            try:
+                from pyside_chat.features.voice.voice_service import VoiceService
+                from PySide6.QtWidgets import QApplication
+
+                svc = VoiceService.get_instance()
+                # moveToThread must be called from the object's current thread
+                # (this warmup worker). Calling it later from the UI thread fails
+                # and leaves VoiceService without an event loop — auto-stop STT
+                # then never runs.
+                app = QApplication.instance()
+                if app is not None and svc is not None:
+                    main_thread = app.thread()
+                    for obj in (
+                        svc,
+                        getattr(svc, "recording_service", None),
+                        getattr(svc, "stt_service", None),
+                        getattr(svc, "tts_service", None),
+                        getattr(svc, "coqui_tts_service", None),
+                        getattr(svc, "openvoice_tts_service", None),
+                    ):
+                        if obj is not None and obj.thread() is not main_thread:
+                            obj.moveToThread(main_thread)
+                    print(
+                        "[VOICE] VoiceService moved to UI thread from warmup"
+                    )
+                self._voice_warmup_bridge.finished.emit()
+            except Exception as e:
+                logger.error(f"Voice warmup failed: {e}", print_to_terminal=True)
+                self._voice_warmup_bridge.failed.emit(str(e))
+
+        import threading
+        threading.Thread(
+            target=_worker, name="VoiceServiceWarmup", daemon=True).start()
+
+    def _adopt_voice_service_to_main_thread(self):
+        """Verify VoiceService lives on the UI thread (move already done in warmup)."""
+        try:
+            from pyside_chat.features.voice.voice_service import VoiceService
+            svc = VoiceService._instance
+            if svc is None:
+                return
+            app = QApplication.instance()
+            if app is None:
+                return
+            main_thread = app.thread()
+            if svc.thread() is not main_thread:
+                logger.error(
+                    "VoiceService still not on UI thread after warmup — "
+                    "auto-stop STT will not work. Recreating on UI thread."
+                )
+                print(
+                    "[VOICE] ❌ VoiceService affinity wrong; recreating on UI thread"
+                )
+                # Last resort: rebuild singleton on the UI thread
+                VoiceService._instance = None
+                VoiceService.get_instance()
+            else:
+                print("[VOICE] ✅ VoiceService is on UI thread")
+        except Exception as e:
+            logger.error(f"Failed to verify VoiceService thread: {e}")
+
+    def _on_voice_warmup_finished(self):
+        self._voice_warmup_running = False
+        self._adopt_voice_service_to_main_thread()
+        self._finish_switch_to_voice()
+
+    def _on_voice_warmup_failed(self, error: str):
+        self._voice_warmup_running = False
+        logger.error(f"Voice warmup error: {error}")
+        self._set_voice_loading(False)
+        if self.voice_controls and hasattr(self.voice_controls, "audio_level_label"):
+            self.voice_controls.audio_level_label.setText(
+                f"🎤 Error: {error}")
+
+    def _finish_switch_to_voice(self):
+        """Complete Voice mode switch after warmup (overlay may still be visible)."""
+        try:
             self._ensure_voice_controls_initialized()
 
             if self.voice_controls_initialized and self.voice_controls:
@@ -637,27 +773,24 @@ class ChatTab(QWidget):
                 if not self.voice_controls.is_voice_service_ready():
                     logger.info(
                         "Voice service not ready, starting initialization")
-                    # The voice controls will handle initialization automatically
-                    # Status will be updated via the voice_status_changed signal
-                    # Show "Initializing" status immediately
                     self.voice_controls.voice_status_changed.emit(
                         "Initializing")
+                    # Keep throbber up until Ready/Error via on_voice_status_changed
                 else:
                     logger.info("Voice service already ready")
-                    # Show "Ready" status immediately
                     self.voice_controls.voice_status_changed.emit("Ready")
+                    self._set_voice_loading(False)
 
                 # Switch to EQ visualizer if enabled
-                eq_mode = self.voice_controls.get_voice_settings().get("eq_visualizer", "None")
+                eq_mode = self.voice_controls.get_voice_settings().get(
+                    "eq_visualizer", "None")
                 logger.debug(f"[VOICE DEBUG] EQ mode from settings: {eq_mode}")
-                
-                # Update EQ visualizer mode
+
                 self.eq_visualizer.update_eq_visualizer_mode(eq_mode)
-                
+
                 if eq_mode != "None":
-                    logger.debug(f"[VOICE DEBUG] Switching to EQ visualizer: {eq_mode}")
-                    logger.debug(f"[VOICE DEBUG] Voice mode: {self.voice_mode}")
-                    logger.debug(f"[VOICE DEBUG] Chat display scroll area: {self.chat_display.scroll_area}")
+                    logger.debug(
+                        f"[VOICE DEBUG] Switching to EQ visualizer: {eq_mode}")
                     self.eq_visualizer.switch_to_eq_visualizer(
                         self.chat_display.scroll_area, self.voice_mode)
                     logger.debug(
@@ -665,16 +798,19 @@ class ChatTab(QWidget):
                 else:
                     logger.debug(
                         "[VOICE DEBUG] Switched to Voice mode without EQ")
-                    
-                # Ensure voice mode is properly set
+
                 self.voice_mode = True
             else:
                 logger.error(
                     "Failed to initialize voice controls for voice mode")
-                # Show error status
-                if hasattr(self.voice_controls, 'audio_level_label'):
+                self._set_voice_loading(False)
+                if self.voice_controls and hasattr(
+                        self.voice_controls, 'audio_level_label'):
                     self.voice_controls.audio_level_label.setText(
                         "🎤 Error: Failed to initialize")
+        except Exception as e:
+            logger.error(f"Failed to finish switch to voice mode: {e}")
+            self._set_voice_loading(False)
 
     def on_temperature_changed(self, temperature: float):
         """Handle temperature change"""
@@ -683,6 +819,9 @@ class ChatTab(QWidget):
 
     def on_personality_changed(self, personality_name: str):
         """Handle personality change"""
+        # Normalize UI display "Folder → name" to service key "Folder.name"
+        if personality_name and " → " in personality_name:
+            personality_name = personality_name.replace(" → ", ".")
         logger.debug(f"Personality changed to: {personality_name}")
 
         # Set the personality in the personality service

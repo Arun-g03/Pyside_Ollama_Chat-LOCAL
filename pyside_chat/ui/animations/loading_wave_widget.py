@@ -31,17 +31,20 @@ class LoadingWaveWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     def _setup_animation_timer(self):
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._update_animation)
         self._timer.setInterval(16)  # ~60 FPS
     def _calculate_minimum_size(self):
         width = (self.num_dots - 1) * self.spacing + self.dot_size
-        height = self.dot_size + 10  # Extra height for wave movement
+        # Extra height so the wave travel stays inside the widget
+        height = self.dot_size + int(self.dot_size * max(self.wave_amplitude, 0.3) * 2) + 12
         return QSize(width, height)
     def start_animation(self):
         if not self._is_animating:
             self._is_animating = True
             self._animation_time = 0.0
             self._timer.start()
+            self.update()
     def stop_animation(self):
         if self._is_animating:
             self._is_animating = False
@@ -56,6 +59,7 @@ class LoadingWaveWidget(QWidget):
             self.update()
     def paintEvent(self, event):
         super().paintEvent(event)
+        # Always draw dots while marked animating (even if timer briefly lagging)
         if not self._is_animating:
             return
         painter = QPainter(self)
@@ -64,16 +68,18 @@ class LoadingWaveWidget(QWidget):
         center_y = self.height() // 2
         total_width = (self.num_dots - 1) * self.spacing
         start_x = center_x - total_width // 2
+        radius = max(2.0, self.dot_size / 2.0)
         for i in range(self.num_dots):
-            wave_offset = math.sin(self._animation_time + i * self.wave_frequency) * self.wave_amplitude
+            phase = self._animation_time * self.wave_frequency + i * 0.7
+            wave_offset = math.sin(phase) * self.wave_amplitude
             x = start_x + i * self.spacing
             y = center_y + wave_offset * self.dot_size
-            opacity_factor = 0.3 + 0.7 * (math.sin(self._animation_time + i * self.wave_frequency) + 1) / 2
+            opacity_factor = 0.35 + 0.65 * (math.sin(phase) + 1) / 2
             color = QColor(self.dot_color)
             color.setAlpha(int(255 * opacity_factor))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
-            painter.drawEllipse(QPointF(x, y), self.dot_size // 2, self.dot_size // 2)
+            painter.drawEllipse(QPointF(float(x), float(y)), radius, radius)
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self.width() < self._calculate_minimum_size().width():

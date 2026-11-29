@@ -5,8 +5,8 @@
   "auto_save_enabled": true,
   "spellcheck_enabled": true,
   "window_size": {
-    "width": 1482,
-    "height": 1237
+    "width": 1105,
+    "height": 902
   },
   "chat_settings": {
     "max_tokens": 2048,
@@ -16,18 +16,22 @@
   },
   "voice_settings": {
     "stt_api": "Vosk",
-    "tts_api": "Coqui TTS",
-    "tts_voice": "",
+    "tts_api": "OpenVoice",
+    "tts_voice": "dynamic",
     "auto_speak": true,
     "voice_speed": 1.0,
-    "recording_timeout": 5,
-    "silence_duration": 1,
-    "silence_threshold": 0.004,
-    "coqui_model": "tts_models/en/vctk/vits",
-    "coqui_speaker": "No speakers available",
-    "eq_visualizer": "Bar EQ",
+    "recording_timeout": 60,
+    "silence_duration": 10,
+    "silence_threshold": 0.009,
+    "mic_sensitivity": 1.0,
+    "coqui_model": "tts_models/en/ljspeech/tacotron2-DDC_ph",
+    "coqui_speaker": "",
+    "openvoice_emotion": "dynamic",
+    "openvoice_voice_gender": "female",
+    "openvoice_voice_lock": true,
+    "eq_visualizer": "Waveform Gradient",
     "tts_streaming": true,
-    "allow_interruptions": false,
+    "allow_interruptions": true,
     "interruption_threshold": 0.5
   },
   "filesystem_tools": {

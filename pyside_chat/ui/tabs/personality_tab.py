@@ -125,8 +125,10 @@ class PersonalityTab(QWidget):
         """)
         selector_layout.addWidget(personality_label)
         self.personality_combo = QComboBox()
-        self.personality_combo.currentTextChanged.connect(
-            self.on_personality_changed)
+        # Use index changed + itemData so we emit "Folder.name" keys,
+        # not the display text "Folder → name" (service lookup needs dots).
+        self.personality_combo.currentIndexChanged.connect(
+            self._on_personality_index_changed)
         self.personality_combo.setStyleSheet("""
             QComboBox {
                 background-color: #2d2d2d;
@@ -771,26 +773,13 @@ class PersonalityTab(QWidget):
                 except Exception as e:
                     logger.error(f"Failed to show error dialog: {e}")
                 
-                first_personality = sorted_personalities[0]
-                self.personality_combo.setCurrentText(first_personality)
-                self.personality_model.set_current_personality(first_personality)
-                self.update_personality_info(first_personality)
+                self._select_personality_by_key(sorted_personalities[0])
             elif "Specialists.assistant" in personalities:
-                self.personality_combo.setCurrentText(
-                    "Specialists → assistant")
-                self.personality_model.set_current_personality(
-                    "Specialists.assistant")
-                self.update_personality_info("Specialists.assistant")
+                self._select_personality_by_key("Specialists.assistant")
             elif "assistant" in personalities:
-                self.personality_combo.setCurrentText("assistant")
-                self.personality_model.set_current_personality("assistant")
-                self.update_personality_info("assistant")
+                self._select_personality_by_key("assistant")
             else:
-                first_personality = sorted_personalities[0]
-                self.personality_combo.setCurrentText(first_personality)
-                self.personality_model.set_current_personality(
-                    first_personality)
-                self.update_personality_info(first_personality)
+                self._select_personality_by_key(sorted_personalities[0])
         else:
             # If no personalities are available, show an error dialog
             show_error_dialog(
@@ -831,9 +820,20 @@ class PersonalityTab(QWidget):
             personality_name = item.text()
             self.update_system_personality_info(personality_name)
 
+    def _extract_system_prompt(self, personality_data: dict) -> str:
+        """Read system prompt from nested prompt block (or top-level fallback)."""
+        if not personality_data:
+            return "No system prompt"
+        prompt_block = personality_data.get("prompt") or {}
+        text = prompt_block.get("system_prompt") or personality_data.get(
+            "system_prompt") or ""
+        return text.strip() or "No system prompt"
+
     def update_system_personality_info(self, personality_name: str):
         """Update the system personality info display"""
         try:
+            if personality_name and " → " in personality_name:
+                personality_name = personality_name.replace(" → ", ".")
             personality_data = self.personality_model.get_personality(
                 personality_name)
             if personality_data:
@@ -847,9 +847,15 @@ class PersonalityTab(QWidget):
                 info_text += f"Category: {metadata.get('category', 'Not specified')}\n"
                 info_text += f"Created: {metadata.get('created_date', 'Unknown')}\n"
                 info_text += f"Modified: {metadata.get('last_modified', 'Unknown')}\n\n"
-                info_text += f"System Prompt:\n{personality_data.get('system_prompt', 'No system prompt')}"
+                info_text += (
+                    f"System Prompt:\n"
+                    f"{self._extract_system_prompt(personality_data)}"
+                )
 
                 self.system_personality_info.setText(info_text)
+            else:
+                self.system_personality_info.setText(
+                    "No information available for this personality.")
         except Exception as e:
             self.system_personality_info.setText(
                 f"Error loading personality info: {e}")
@@ -860,15 +866,41 @@ class PersonalityTab(QWidget):
             personality_name = item.text()
             self.update_personality_info(personality_name)
 
+    def _select_personality_by_key(self, personality_key: str):
+        """Select combo item by stored key (Folder.name), not display text."""
+        for i in range(self.personality_combo.count()):
+            if self.personality_combo.itemData(i) == personality_key:
+                self.personality_combo.setCurrentIndex(i)
+                break
+        self.personality_model.set_current_personality(personality_key)
+        self.update_personality_info(personality_key)
+
+    def _on_personality_index_changed(self, index: int):
+        """Handle combo index change — resolve to real personality key."""
+        if index < 0:
+            return
+        personality_key = self.personality_combo.itemData(index)
+        if not personality_key:
+            # Fallback: convert "Folder → name" display back to "Folder.name"
+            display = self.personality_combo.itemText(index) or ""
+            personality_key = display.replace(" → ", ".")
+        self.on_personality_changed(str(personality_key))
+
     def on_personality_changed(self, personality_name: str):
-        """Handle personality selection change"""
+        """Handle personality selection change (expects Folder.name key)."""
         if personality_name:
+            # Normalize accidental display strings
+            if " → " in personality_name:
+                personality_name = personality_name.replace(" → ", ".")
+            self.personality_model.set_current_personality(personality_name)
             self.update_personality_info(personality_name)
             self.personality_changed.emit(personality_name)
 
     def update_personality_info(self, personality_name: str):
         """Update the personality info display"""
         try:
+            if personality_name and " → " in personality_name:
+                personality_name = personality_name.replace(" → ", ".")
             personality_data = self.personality_model.get_personality(
                 personality_name)
             if personality_data:
@@ -882,7 +914,10 @@ class PersonalityTab(QWidget):
                 info_text += f"Category: {metadata.get('category', 'Not specified')}\n"
                 info_text += f"Created: {metadata.get('created_date', 'Unknown')}\n"
                 info_text += f"Modified: {metadata.get('last_modified', 'Unknown')}\n\n"
-                info_text += f"System Prompt:\n{personality_data.get('system_prompt', 'No system prompt')}"
+                info_text += (
+                    f"System Prompt:\n"
+                    f"{self._extract_system_prompt(personality_data)}"
+                )
 
                 self.personality_info.setPlainText(info_text)
             else:
@@ -1144,8 +1179,9 @@ class PersonalityTab(QWidget):
             try:
                 personality_data = self.personality_model.get_personality(
                     current_personality)
-                return personality_data.get('system_prompt', '') if personality_data else ''
-            except:
+                text = self._extract_system_prompt(personality_data or {})
+                return "" if text == "No system prompt" else text
+            except Exception:
                 return ''
         return ''
 

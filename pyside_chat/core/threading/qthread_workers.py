@@ -300,30 +300,32 @@ class ChatStreamingWorker(StreamingWorker):
 
             messages = list(context_messages)
             if tools:
+                # Capability note only — do NOT override personality or force
+                # project investigation on every turn. Use tools when the user
+                # asks about local files/folders/code.
                 tools_hint = (
-                    "You have filesystem tools for gathering local context: "
-                    "list_directory, search_files, and read_file.\n"
-                    "Investigation rules:\n"
-                    "- Prefer tools over guessing from directory or file names.\n"
-                    "- After listing, search for and read overview docs "
-                    "(README*, *OVERVIEW*, *ARCHITECTURE*, setup/guides) "
-                    "before summarizing what a project or platform is about.\n"
-                    "- Do not give a final answer until you have text from files, "
-                    "not only folder names.\n"
-                    "- Use multiple tool rounds; stop only when you can cite "
-                    "what you read.\n"
-                    "- On follow-ups about the same path, use tools again if "
-                    "prior context was only a listing.\n"
-                    "You may request paths outside the default project folder; "
-                    "the user will see an in-chat allow/deny prompt and can approve access."
+                    "Optional tools (use only when the user asks about local "
+                    "files, folders, code, or a project on disk): "
+                    "list_directory, search_files, read_file, write_file, "
+                    "create_directory. "
+                    "For normal conversation, stay in character and answer "
+                    "directly without tools. "
+                    "When the user asks to create or save a file, use "
+                    "write_file (and create_directory if needed). "
+                    "When reading, prefer file contents over guessing from "
+                    "names. Paths outside the default folder may prompt the "
+                    "user to allow/deny access."
                 )
                 if messages and messages[0].get("role") == "system":
                     messages[0] = {
                         **messages[0],
-                        "content": (messages[0].get("content") or "") + "\n\n" + tools_hint,
+                        "content": (messages[0].get("content") or "")
+                        + "\n\n" + tools_hint,
                     }
                 else:
-                    messages.insert(0, {"role": "system", "content": tools_hint})
+                    messages.insert(
+                        0, {"role": "system", "content": tools_hint}
+                    )
 
             chunk_count = 0
             rounds = max_tool_rounds if tools else 1
@@ -472,10 +474,10 @@ class ChatStreamingWorker(StreamingWorker):
                 if needs_evidence_nudge:
                     evidence_nudge_sent = True
                     nudge = (
-                        "You have only listed or searched so far. "
-                        "Read 1–3 key docs that explain purpose "
-                        "(README, architecture/overview, or setup guides), "
-                        "then answer with evidence from those files."
+                        "You listed or searched files but have not read any. "
+                        "If you still need file contents to answer the user's "
+                        "question, call read_file on 1–3 relevant files, then "
+                        "answer. If tools are not needed, answer directly."
                     )
                     messages.append({
                         "role": "assistant",

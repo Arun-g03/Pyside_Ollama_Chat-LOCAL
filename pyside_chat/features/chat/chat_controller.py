@@ -1277,6 +1277,30 @@ class ChatController(QObject):
                 print("[TTS_DIRECT] 🔇 Text was empty after cleaning, skipping TTS")
                 return
                 
+            # Bias OpenVoice emotion from the active personality tone/style
+            try:
+                if self.personality_service and hasattr(
+                    self.voice_service, "set_personality_service"
+                ):
+                    self.voice_service.set_personality_service(
+                        self.personality_service
+                    )
+                pdata = (
+                    self.personality_service.get_current_personality()
+                    if self.personality_service
+                    else None
+                )
+                if pdata and isinstance(pdata, dict):
+                    traits = pdata.get("traits") or {}
+                    self.voice_service.voice_settings["personality_tone"] = (
+                        traits.get("tone")
+                    )
+                    self.voice_service.voice_settings["personality_style"] = (
+                        traits.get("style")
+                    )
+            except Exception as hint_err:
+                logger.debug(f"[TTS_DIRECT] Personality tone hint skipped: {hint_err}")
+
             logger.debug(f"[TTS_DIRECT] Speaking text: {spoken_text[:50]}...")
             print(f"[TTS_DIRECT] 🎤 Speaking cleaned text: {spoken_text[:50]}...")
             self.voice_service.speak_text(spoken_text)

@@ -71,8 +71,23 @@ class VoiceSettingsDialog(QDialog):
         self.tts_apis = {
             "Coqui TTS": {
                 "requires_internet": False,
-                "description": "High-quality local TTS with emotion control and multi-speaker support",
+                "description": "Local multi-speaker TTS (VITS). Fast; limited emotion.",
                 "voices": ["default"]},
+            "OpenVoice": {
+                "requires_internet": False,
+                "description": "Local OpenVoice V1. Emotion=dynamic follows each sentence; or lock a fixed style.",
+                "voices": [
+                    "dynamic",
+                    "default",
+                    "friendly",
+                    "cheerful",
+                    "excited",
+                    "sad",
+                    "angry",
+                    "terrified",
+                    "shouting",
+                    "whispering",
+                ]},
             "Azure Speech": {
                 "requires_internet": True,
                 "description": "Microsoft's TTS service",
@@ -119,8 +134,12 @@ class VoiceSettingsDialog(QDialog):
             "recording_timeout": 10.0,
             "silence_duration": 2.0,
             "silence_threshold": 0.005,
+            "mic_sensitivity": 1.0,
             "coqui_model": "tts_models/en/vctk/vits",
             "coqui_speaker": "ED",
+            "openvoice_emotion": "dynamic",
+            "openvoice_voice_gender": "male",
+            "openvoice_voice_lock": True,
             "eq_visualizer": "None",
             "tts_streaming": True,  # Enable streaming by default
             "allow_interruptions": True,  # Allow user interruptions
@@ -295,20 +314,6 @@ class VoiceSettingsDialog(QDialog):
         widget = QWidget()
         layout = QVBoxLayout(widget)
 
-        # Internet status
-        internet_group = QGroupBox("Internet Connection")
-        internet_layout = QVBoxLayout(internet_group)
-
-        self.internet_status_label = QLabel("Checking internet connection...")
-        self.internet_status_label.setStyleSheet("color: #ffa500;")
-        internet_layout.addWidget(self.internet_status_label)
-
-        self.refresh_internet_button = QPushButton("Refresh")
-        self.refresh_internet_button.setMaximumWidth(100)
-        internet_layout.addWidget(self.refresh_internet_button)
-
-        layout.addWidget(internet_group)
-
         # STT API selection
         stt_group = QGroupBox("Speech-to-Text API")
         stt_layout = QVBoxLayout(stt_group)
@@ -327,8 +332,120 @@ class VoiceSettingsDialog(QDialog):
         stt_layout.addWidget(self.stt_description_label)
 
         layout.addWidget(stt_group)
-        layout.addStretch()
 
+        # Mic / speech detection (silence, sensitivity, interruptions)
+        detection_group = QGroupBox("Speech Detection")
+        detection_layout = QVBoxLayout(detection_group)
+
+        # Mic volume sensitivity
+        mic_row = QHBoxLayout()
+        mic_row.addWidget(QLabel("Mic Sensitivity:"))
+        self.mic_sensitivity_spinbox = QDoubleSpinBox()
+        self.mic_sensitivity_spinbox.setRange(0.5, 3.0)
+        self.mic_sensitivity_spinbox.setSingleStep(0.1)
+        self.mic_sensitivity_spinbox.setDecimals(1)
+        self.mic_sensitivity_spinbox.setValue(
+            float(self.current_settings.get("mic_sensitivity", 1.0))
+        )
+        self.mic_sensitivity_spinbox.setToolTip(
+            "Boost or reduce microphone level used for speech detection. "
+            "Higher = pick up quieter speech (may catch more noise)."
+        )
+        mic_row.addWidget(self.mic_sensitivity_spinbox)
+        self.mic_sensitivity_label = QLabel("Normal")
+        self.mic_sensitivity_label.setStyleSheet(
+            "color: #ccc; font-style: italic;")
+        mic_row.addWidget(self.mic_sensitivity_label)
+        mic_row.addStretch()
+        detection_layout.addLayout(mic_row)
+
+        # Silence duration
+        silence_duration_layout = QHBoxLayout()
+        silence_duration_layout.addWidget(
+            QLabel("Silence Duration (seconds):"))
+        self.silence_duration_spinbox = QSpinBox()
+        self.silence_duration_spinbox.setRange(1, 10)
+        self.silence_duration_spinbox.setValue(2)
+        self.silence_duration_spinbox.setToolTip(
+            "How long to wait after you stop talking before ending the take")
+        silence_duration_layout.addWidget(self.silence_duration_spinbox)
+        silence_duration_layout.addStretch()
+        detection_layout.addLayout(silence_duration_layout)
+
+        # Silence threshold
+        silence_threshold_layout = QHBoxLayout()
+        silence_threshold_layout.addWidget(QLabel("Silence Threshold:"))
+        self.silence_threshold_spinbox = QDoubleSpinBox()
+        self.silence_threshold_spinbox.setRange(0.001, 0.1)
+        self.silence_threshold_spinbox.setSingleStep(0.001)
+        self.silence_threshold_spinbox.setValue(0.005)
+        self.silence_threshold_spinbox.setDecimals(3)
+        self.silence_threshold_spinbox.setToolTip(
+            "Audio level below this counts as silence after speech starts "
+            "(lower = more sensitive / harder to end)"
+        )
+        silence_threshold_layout.addWidget(self.silence_threshold_spinbox)
+        self.calibrate_button = QPushButton("Calibrate")
+        self.calibrate_button.setToolTip(
+            "Calibrate silence threshold using your microphone")
+        silence_threshold_layout.addWidget(self.calibrate_button)
+        self.sensitivity_label = QLabel("Gate: Balanced")
+        self.sensitivity_label.setStyleSheet(
+            "color: #ccc; font-style: italic;")
+        silence_threshold_layout.addWidget(self.sensitivity_label)
+        silence_threshold_layout.addStretch()
+        detection_layout.addLayout(silence_threshold_layout)
+
+        # Recording timeout
+        timeout_layout = QHBoxLayout()
+        timeout_layout.addWidget(QLabel("Recording Timeout (seconds):"))
+        self.timeout_spinbox = QSpinBox()
+        self.timeout_spinbox.setRange(5, 120)
+        self.timeout_spinbox.setValue(30)
+        self.timeout_spinbox.setToolTip(
+            "Max idle time with no speech before auto-stop. "
+            "Resets every time you speak — will not cut you off mid-sentence."
+        )
+        timeout_layout.addWidget(self.timeout_spinbox)
+        timeout_layout.addStretch()
+        detection_layout.addLayout(timeout_layout)
+
+        # Interruptions
+        self.allow_interruptions_checkbox = QCheckBox(
+            "Allow user to interrupt AI responses")
+        self.allow_interruptions_checkbox.setChecked(True)
+        self.allow_interruptions_checkbox.setToolTip(
+            "Let speaking cut off AI TTS playback")
+        detection_layout.addWidget(self.allow_interruptions_checkbox)
+
+        interrupt_row = QHBoxLayout()
+        interrupt_row.addWidget(QLabel("Interruption Threshold:"))
+        self.interruption_threshold_spinbox = QDoubleSpinBox()
+        self.interruption_threshold_spinbox.setRange(0.1, 1.0)
+        self.interruption_threshold_spinbox.setSingleStep(0.1)
+        self.interruption_threshold_spinbox.setValue(0.5)
+        self.interruption_threshold_spinbox.setToolTip(
+            "How loud you must speak to interrupt TTS "
+            "(lower = easier to interrupt)"
+        )
+        interrupt_row.addWidget(self.interruption_threshold_spinbox)
+        interrupt_row.addStretch()
+        detection_layout.addLayout(interrupt_row)
+
+        layout.addWidget(detection_group)
+
+        # Internet status (STT-related APIs)
+        internet_group = QGroupBox("Internet Connection")
+        internet_layout = QVBoxLayout(internet_group)
+        self.internet_status_label = QLabel("Checking internet connection...")
+        self.internet_status_label.setStyleSheet("color: #ffa500;")
+        internet_layout.addWidget(self.internet_status_label)
+        self.refresh_internet_button = QPushButton("Refresh")
+        self.refresh_internet_button.setMaximumWidth(100)
+        internet_layout.addWidget(self.refresh_internet_button)
+        layout.addWidget(internet_group)
+
+        layout.addStretch()
         return widget
 
     def create_tts_tab(self):
@@ -417,6 +534,67 @@ class VoiceSettingsDialog(QDialog):
         self.coqui_controls.setVisible(False)
         voice_layout.addWidget(self.coqui_controls)
 
+        # OpenVoice emotion/style controls
+        self.openvoice_controls = QWidget()
+        ov_layout = QVBoxLayout(self.openvoice_controls)
+        ov_layout.setContentsMargins(0, 0, 0, 0)
+
+        emotion_row = QHBoxLayout()
+        emotion_row.addWidget(QLabel("Emotion / style:"))
+        self.openvoice_emotion_combo = QComboBox()
+        self.openvoice_emotion_combo.addItems([
+            "dynamic",
+            "default",
+            "friendly",
+            "cheerful",
+            "excited",
+            "sad",
+            "angry",
+            "terrified",
+            "shouting",
+            "whispering",
+        ])
+        self.openvoice_emotion_combo.setCurrentText(
+            self.current_settings.get("openvoice_emotion", "dynamic")
+        )
+        self.openvoice_emotion_combo.currentTextChanged.connect(
+            self.on_openvoice_emotion_changed
+        )
+        emotion_row.addWidget(self.openvoice_emotion_combo)
+        ov_layout.addLayout(emotion_row)
+
+        gender_row = QHBoxLayout()
+        gender_row.addWidget(QLabel("Voice:"))
+        self.openvoice_gender_combo = QComboBox()
+        self.openvoice_gender_combo.addItems(["male", "female"])
+        self.openvoice_gender_combo.setCurrentText(
+            self.current_settings.get("openvoice_voice_gender", "male")
+        )
+        self.openvoice_gender_combo.setToolTip(
+            "Male uses tone-color lock to a male reference (built once via Coqui). "
+            "Female uses the OpenVoice EN default identity."
+        )
+        self.openvoice_gender_combo.currentTextChanged.connect(
+            self.on_openvoice_gender_changed
+        )
+        gender_row.addWidget(self.openvoice_gender_combo)
+        gender_row.addStretch()
+        ov_layout.addLayout(gender_row)
+
+        self.openvoice_info_label = QLabel(
+            "OpenVoice is local (MIT). emotion=dynamic follows the text; "
+            "Voice=male/female locks one speaker identity across emotion styles. "
+            "First male speak builds a short reference (one-time)."
+        )
+        self.openvoice_info_label.setWordWrap(True)
+        self.openvoice_info_label.setStyleSheet(
+            "color: #ccc; font-style: italic; margin-top: 5px;"
+        )
+        ov_layout.addWidget(self.openvoice_info_label)
+
+        self.openvoice_controls.setVisible(False)
+        voice_layout.addWidget(self.openvoice_controls)
+
         # Standard voice selection (for other TTS APIs)
         self.standard_voice_widget = QWidget()
         self.standard_voice_layout = QVBoxLayout(self.standard_voice_widget)
@@ -468,113 +646,6 @@ class VoiceSettingsDialog(QDialog):
         general_layout.addWidget(self.auto_speak_checkbox)
         layout.addWidget(general_group)
 
-        # Interruption settings group (always visible)
-        interruption_group = QGroupBox("Interruption Settings")
-        interruption_layout = QVBoxLayout(interruption_group)
-        self.allow_interruptions_checkbox = QCheckBox(
-            "Allow user to interrupt AI responses")
-        self.allow_interruptions_checkbox.setChecked(True)
-        self.allow_interruptions_checkbox.setToolTip(
-            "Enable this to allow users to interrupt AI responses by speaking")
-        interruption_layout.addWidget(self.allow_interruptions_checkbox)
-        # Interruption threshold
-        threshold_layout = QHBoxLayout()
-        threshold_layout.addWidget(QLabel("Interruption Threshold:"))
-        self.interruption_threshold_spinbox = QDoubleSpinBox()
-        self.interruption_threshold_spinbox.setRange(0.1, 1.0)
-        self.interruption_threshold_spinbox.setSingleStep(0.1)
-        self.interruption_threshold_spinbox.setValue(0.5)
-        self.interruption_threshold_spinbox.setToolTip(
-            "Audio level threshold for detecting user interruptions (higher = more sensitive)")
-        threshold_layout.addWidget(self.interruption_threshold_spinbox)
-        threshold_layout.addStretch()
-        interruption_layout.addLayout(threshold_layout)
-        layout.addWidget(interruption_group)
-
-        # Recording timeout
-        timeout_group = QGroupBox("Recording Timeout")
-        timeout_layout = QHBoxLayout(timeout_group)
-        timeout_layout.addWidget(QLabel("Recording Timeout (seconds):"))
-        self.timeout_spinbox = QSpinBox()
-        self.timeout_spinbox.setRange(1, 60)
-        self.timeout_spinbox.setValue(10)
-        self.timeout_spinbox.setToolTip(
-            "Maximum recording duration before auto-stop (fallback)")
-        timeout_layout.addWidget(self.timeout_spinbox)
-        timeout_layout.addStretch()
-        layout.addWidget(timeout_group)
-
-        # Audio Gate Settings
-        audio_gate_group = QGroupBox("Audio Gate Settings")
-        audio_gate_layout = QVBoxLayout(audio_gate_group)
-
-        # Silence duration setting
-        silence_duration_layout = QHBoxLayout()
-        silence_duration_layout.addWidget(
-            QLabel("Silence Duration (seconds):"))
-
-        self.silence_duration_spinbox = QSpinBox()
-        self.silence_duration_spinbox.setRange(1, 10)
-        self.silence_duration_spinbox.setValue(2)
-        self.silence_duration_spinbox.setToolTip(
-            "Duration of silence before auto-stop")
-        self.silence_duration_spinbox.setStyleSheet("""
-            QSpinBox {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                border: 1px solid #555;
-                border-radius: 5px;
-                padding: 5px;
-                font-family: 'Segoe UI', Arial, sans-serif;
-                font-size: 14px;
-            }
-        """)
-        silence_duration_layout.addWidget(self.silence_duration_spinbox)
-        silence_duration_layout.addStretch()
-
-        audio_gate_layout.addLayout(silence_duration_layout)
-
-        # Silence threshold setting
-        silence_threshold_layout = QHBoxLayout()
-        silence_threshold_layout.addWidget(QLabel("Silence Threshold:"))
-
-        self.silence_threshold_spinbox = QDoubleSpinBox()
-        self.silence_threshold_spinbox.setRange(0.001, 0.1)
-        self.silence_threshold_spinbox.setSingleStep(0.001)
-        self.silence_threshold_spinbox.setValue(0.005)
-        self.silence_threshold_spinbox.setDecimals(3)
-        self.silence_threshold_spinbox.setToolTip(
-            "Audio level threshold for detecting silence (lower = more sensitive)")
-        self.silence_threshold_spinbox.setStyleSheet("""
-            QDoubleSpinBox {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                border: 1px solid #555;
-                border-radius: 5px;
-                padding: 5px;
-                font-family: 'Segoe UI', Arial, sans-serif;
-                font-size: 14px;
-            }
-        """)
-        silence_threshold_layout.addWidget(self.silence_threshold_spinbox)
-
-        # Add Calibrate button
-        self.calibrate_button = QPushButton("Calibrate")
-        self.calibrate_button.setToolTip(
-            "Automatically calibrate silence threshold using your microphone")
-        silence_threshold_layout.addWidget(self.calibrate_button)
-        silence_threshold_layout.addStretch()
-
-        audio_gate_layout.addLayout(silence_threshold_layout)
-
-        # Sensitivity indicator
-        self.sensitivity_label = QLabel("Sensitivity: Medium")
-        self.sensitivity_label.setStyleSheet(
-            "color: #ccc; font-style: italic;")
-        audio_gate_layout.addWidget(self.sensitivity_label)
-
-        general_layout.addWidget(audio_gate_group)
-
         # EQ Visualizer selection
         eq_group = QGroupBox("EQ Visualizer")
         eq_layout = QHBoxLayout(eq_group)
@@ -583,49 +654,19 @@ class VoiceSettingsDialog(QDialog):
         self.eq_selector.setMinimumWidth(180)
         eq_layout.addWidget(self.eq_selector)
         eq_layout.addStretch()
-        general_layout.addWidget(eq_group)
+        layout.addWidget(eq_group)
 
         # TTS Streaming Settings
         tts_streaming_group = QGroupBox("TTS Streaming Settings")
         tts_streaming_layout = QVBoxLayout(tts_streaming_group)
-
         self.streaming_checkbox = QCheckBox("Enable streaming TTS")
         self.streaming_checkbox.setChecked(True)
         self.streaming_checkbox.setToolTip(
             "Use streaming TTS for better responsiveness")
         tts_streaming_layout.addWidget(self.streaming_checkbox)
+        layout.addWidget(tts_streaming_group)
 
-        general_layout.addWidget(tts_streaming_group)
-
-        # Internet connectivity
-        internet_group = QGroupBox("Internet Connectivity")
-        internet_layout = QVBoxLayout(internet_group)
-
-        self.internet_status_label = QLabel("Checking internet connection...")
-        self.internet_status_label.setStyleSheet("color: #ffa500;")
-        internet_layout.addWidget(self.internet_status_label)
-
-        self.refresh_internet_button = QPushButton("Refresh Connection Status")
-        self.refresh_internet_button.setStyleSheet("""
-            QPushButton {
-                background-color: #0078d4;
-                color: white;
-                border: none;
-                border-radius: 5px;
-                padding: 8px 16px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #106ebe;
-            }
-        """)
-        internet_layout.addWidget(self.refresh_internet_button)
-
-        general_layout.addWidget(internet_group)
-
-        layout.addWidget(general_group)
         layout.addStretch()
-
         return widget
 
     def setup_connections(self):
@@ -635,6 +676,8 @@ class VoiceSettingsDialog(QDialog):
         self.voice_combo.currentTextChanged.connect(self.on_voice_changed)
         self.silence_threshold_spinbox.valueChanged.connect(
             self.on_silence_threshold_changed)
+        self.mic_sensitivity_spinbox.valueChanged.connect(
+            self.on_mic_sensitivity_changed)
         self.eq_selector.currentTextChanged.connect(
             self.on_eq_visualizer_changed)
         self.refresh_internet_button.clicked.connect(
@@ -644,6 +687,8 @@ class VoiceSettingsDialog(QDialog):
         self.save_button.clicked.connect(self.save_settings)
         # Connect calibrate button
         self.calibrate_button.clicked.connect(self.open_calibration_dialog)
+        self.on_mic_sensitivity_changed(
+            self.mic_sensitivity_spinbox.value())
 
     def check_internet_connection(self):
         """Check internet connectivity"""
@@ -831,19 +876,66 @@ class VoiceSettingsDialog(QDialog):
         if clean_name == "Coqui TTS":
             # Always show Coqui controls, even for single-speaker models
             self.coqui_controls.setVisible(True)
+            self.openvoice_controls.setVisible(False)
             self.standard_voice_widget.setVisible(False)
 
             # Refresh Coqui TTS UI (reuse service if possible)
             self.refresh_coqui_ui(force_refresh_service=False)
-        else:
-            # Hide Coqui TTS controls and show standard voice selection
+        elif clean_name == "OpenVoice":
             self.coqui_controls.setVisible(False)
+            self.openvoice_controls.setVisible(True)
+            self.standard_voice_widget.setVisible(False)
+            emotion = self.current_settings.get("openvoice_emotion", "dynamic")
+            idx = self.openvoice_emotion_combo.findText(emotion)
+            if idx >= 0:
+                self.openvoice_emotion_combo.setCurrentIndex(idx)
+            gender = self.current_settings.get("openvoice_voice_gender", "male")
+            gidx = self.openvoice_gender_combo.findText(gender)
+            if gidx >= 0:
+                self.openvoice_gender_combo.setCurrentIndex(gidx)
+            # Mirror emotion into voice_combo for compatibility
+            self.voice_combo.clear()
+            self.voice_combo.addItem("dynamic")
+            for voice in api_info.get("voices", []):
+                self.voice_combo.addItem(voice)
+            if idx >= 0:
+                self.voice_combo.setCurrentText(emotion)
+        else:
+            # Hide Coqui/OpenVoice controls and show standard voice selection
+            self.coqui_controls.setVisible(False)
+            self.openvoice_controls.setVisible(False)
             self.standard_voice_widget.setVisible(True)
 
             # Use predefined voices for other APIs
             voices = api_info.get("voices", [])
             for voice in voices:
                 self.voice_combo.addItem(voice)
+
+    def on_openvoice_gender_changed(self, gender: str):
+        """Handle OpenVoice male/female voice identity."""
+        gender = (gender or "male").strip().lower()
+        self.current_settings["openvoice_voice_gender"] = gender
+        try:
+            from pyside_chat.features.voice.voice_service import VoiceService
+            vs = VoiceService.get_instance()
+            if vs and vs.tts_service and hasattr(vs.tts_service, "set_voice_gender"):
+                vs.tts_service.set_voice_gender(gender)
+        except Exception as e:
+            logger.debug(f"OpenVoice gender apply note: {e}")
+        logger.info(f"OpenVoice voice gender set to: {gender}")
+
+    def on_openvoice_emotion_changed(self, emotion: str):
+        """Handle OpenVoice emotion/style selection."""
+        if not emotion:
+            return
+        self.current_settings["openvoice_emotion"] = emotion
+        self.current_settings["tts_voice"] = emotion
+        # Keep voice combo in sync when visible path uses it
+        if hasattr(self, "voice_combo"):
+            if self.voice_combo.findText(emotion) < 0:
+                self.voice_combo.addItem(emotion)
+            self.voice_combo.setCurrentText(emotion)
+        logger.info(f"OpenVoice emotion set to: {emotion}")
 
     def on_voice_changed(self, voice: str):
         """Handle voice selection change"""
@@ -1148,25 +1240,39 @@ class VoiceSettingsDialog(QDialog):
     def on_silence_threshold_changed(self, value: float):
         """Handle silence threshold value change"""
         if value <= 0.001:
-            self.sensitivity_label.setText("(Very Sensitive)")
+            self.sensitivity_label.setText("Gate: Very open")
             self.sensitivity_label.setStyleSheet(
                 "color: #ff0000; font-style: italic;")
         elif value <= 0.005:
-            self.sensitivity_label.setText("(Sensitive)")
+            self.sensitivity_label.setText("Gate: Sensitive")
             self.sensitivity_label.setStyleSheet(
                 "color: #ff6600; font-style: italic;")
         elif value <= 0.01:
-            self.sensitivity_label.setText("(Balanced)")
+            self.sensitivity_label.setText("Gate: Balanced")
             self.sensitivity_label.setStyleSheet(
                 "color: #00ff00; font-style: italic;")
         elif value <= 0.05:
-            self.sensitivity_label.setText("(Less Sensitive)")
+            self.sensitivity_label.setText("Gate: Strict")
             self.sensitivity_label.setStyleSheet(
                 "color: #ffff00; font-style: italic;")
         else:
-            self.sensitivity_label.setText("(Not Sensitive)")
+            self.sensitivity_label.setText("Gate: Very strict")
             self.sensitivity_label.setStyleSheet(
                 "color: #00ffff; font-style: italic;")
+
+    def on_mic_sensitivity_changed(self, value: float):
+        """Update mic sensitivity hint label."""
+        if value < 0.8:
+            text, color = "Quieter mic", "#00ffff"
+        elif value <= 1.2:
+            text, color = "Normal", "#00ff00"
+        elif value <= 2.0:
+            text, color = "Boosted", "#ff6600"
+        else:
+            text, color = "High boost", "#ff0000"
+        self.mic_sensitivity_label.setText(text)
+        self.mic_sensitivity_label.setStyleSheet(
+            f"color: {color}; font-style: italic;")
 
     def test_settings(self):
         """Test the current voice settings"""
@@ -1277,8 +1383,20 @@ class VoiceSettingsDialog(QDialog):
             "recording_timeout": safe_get_value("timeout_spinbox", 10.0),
             "silence_duration": safe_get_value("silence_duration_spinbox", 2.0),
             "silence_threshold": safe_get_value("silence_threshold_spinbox", 0.005),
+            "mic_sensitivity": safe_get_value("mic_sensitivity_spinbox", 1.0),
             "coqui_model": getattr(self, "selected_coqui_model", safe_get_text("model_combo") if hasattr(self, "model_combo") else None),
             "coqui_speaker": coqui_speaker,
+            "openvoice_emotion": safe_get_text(
+                "openvoice_emotion_combo",
+                self.current_settings.get("openvoice_emotion", "dynamic"),
+            ),
+            "openvoice_voice_gender": safe_get_text(
+                "openvoice_gender_combo",
+                self.current_settings.get("openvoice_voice_gender", "male"),
+            ),
+            "openvoice_voice_lock": self.current_settings.get(
+                "openvoice_voice_lock", True
+            ),
             "eq_visualizer": safe_get_text("eq_selector", "None"),
             "tts_streaming": safe_get_checked("streaming_checkbox", True),
             "allow_interruptions": safe_get_checked("allow_interruptions_checkbox", True),
@@ -1327,6 +1445,24 @@ class VoiceSettingsDialog(QDialog):
             except RuntimeError as e:
                 logger.warning(f"Failed to set tts_api combo: {e}")
 
+        if "openvoice_emotion" in settings and hasattr(self, "openvoice_emotion_combo"):
+            try:
+                emotion = settings["openvoice_emotion"]
+                idx = self.openvoice_emotion_combo.findText(emotion)
+                if idx >= 0:
+                    self.openvoice_emotion_combo.setCurrentIndex(idx)
+            except RuntimeError as e:
+                logger.warning(f"Failed to set OpenVoice emotion combo: {e}")
+
+        if "openvoice_voice_gender" in settings and hasattr(self, "openvoice_gender_combo"):
+            try:
+                gender = settings["openvoice_voice_gender"]
+                gidx = self.openvoice_gender_combo.findText(gender)
+                if gidx >= 0:
+                    self.openvoice_gender_combo.setCurrentIndex(gidx)
+            except RuntimeError as e:
+                logger.warning(f"Failed to set OpenVoice gender combo: {e}")
+
         if "tts_voice" in settings and hasattr(self, "voice_combo"):
             try:
                 index = self.voice_combo.findText(settings["tts_voice"])
@@ -1354,6 +1490,15 @@ class VoiceSettingsDialog(QDialog):
             # Update sensitivity indicator
             self.on_silence_threshold_changed(
                 float(settings["silence_threshold"]))
+
+        if "mic_sensitivity" in settings and hasattr(
+                self, "mic_sensitivity_spinbox"):
+            try:
+                mic_val = float(settings["mic_sensitivity"])
+                self.mic_sensitivity_spinbox.setValue(mic_val)
+                self.on_mic_sensitivity_changed(mic_val)
+            except (RuntimeError, TypeError, ValueError) as e:
+                logger.warning(f"Failed to set mic_sensitivity: {e}")
 
         if "tts_streaming" in settings:
             self.streaming_checkbox.setChecked(settings["tts_streaming"])
@@ -1439,26 +1584,43 @@ class VoiceSettingsDialog(QDialog):
                     voice_service.tts_service.set_voice(speaker)
 
     def open_calibration_dialog(self):
-        dialog = CalibrateSilenceThresholdDialog(self)
-        if dialog.exec_() == QDialog.Accepted:
+        mic_sensitivity = 1.0
+        if hasattr(self, "mic_sensitivity_spinbox"):
+            try:
+                mic_sensitivity = float(self.mic_sensitivity_spinbox.value())
+            except Exception:
+                mic_sensitivity = 1.0
+        dialog = CalibrateSilenceThresholdDialog(
+            self, mic_sensitivity=mic_sensitivity
+        )
+        if dialog.exec() == QDialog.Accepted:
             new_threshold = dialog.get_result()
             if new_threshold:
                 self.silence_threshold_spinbox.setValue(new_threshold)
+                self.on_silence_threshold_changed(new_threshold)
 
 # --- Calibration Dialog ---
 
 
 class CalibrateSilenceThresholdDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, mic_sensitivity: float = 1.0):
         super().__init__(parent)
         self.setWindowTitle("Calibrate Silence Threshold")
         self.setModal(True)
         self.setMinimumWidth(400)
         self.result = None
+        # Match RecordingService._calculate_audio_level gain
+        self.mic_sensitivity = max(0.5, min(3.0, float(mic_sensitivity or 1.0)))
         self.layout = QVBoxLayout(self)
         self.instructions = QLabel(
             "Step 1: Please stay silent. Measuring background noise...")
         self.layout.addWidget(self.instructions)
+        self.sensitivity_hint = QLabel(
+            f"Using mic sensitivity ×{self.mic_sensitivity:.1f}"
+        )
+        self.sensitivity_hint.setStyleSheet(
+            "color: #ccc; font-style: italic;")
+        self.layout.addWidget(self.sensitivity_hint)
         self.progress = QProgressBar()
         # Thread-safe UI update
         from pyside_chat.core.utils.threading_utils import safe_ui_update
@@ -1474,6 +1636,8 @@ class CalibrateSilenceThresholdDialog(QDialog):
         self.silence_level = None
         self.speech_level = None
         self.duration_ms = 5000  # 5 seconds per step
+        self.audio = None
+        self.stream = None
         self._start_step(0)
 
     def _start_step(self, step):
@@ -1515,11 +1679,12 @@ class CalibrateSilenceThresholdDialog(QDialog):
             rms = (sum(sample * sample for sample in samples) /
                    len(samples)) ** 0.5
             normalized_rms = rms / 32768.0
-            self.samples.append(normalized_rms)
+            # Same gain path as RecordingService._calculate_audio_level
+            level = min(1.0, max(0.0, normalized_rms * self.mic_sensitivity))
+            self.samples.append(level)
         if elapsed >= self.duration_ms:
             self.timer.stop()
-            self.stream.close()
-            self.audio.terminate()
+            self._close_stream()
             avg_level = sum(self.samples) / \
                 len(self.samples) if self.samples else 0.0
             if self.step == 0:
@@ -1529,21 +1694,53 @@ class CalibrateSilenceThresholdDialog(QDialog):
                 self.speech_level = avg_level
                 self._finish()
 
+    def _close_stream(self):
+        try:
+            if self.stream is not None:
+                self.stream.stop_stream()
+                self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
+        try:
+            if self.audio is not None:
+                self.audio.terminate()
+        except Exception:
+            pass
+        self.audio = None
+
+    def reject(self):
+        self.timer.stop()
+        self._close_stream()
+        super().reject()
+
     def _finish(self):
         # Calculate threshold: noise + 30% of (speech - noise)
+        # Levels already include mic_sensitivity, so threshold matches runtime.
         if self.silence_level is not None and self.speech_level is not None:
             margin = (self.speech_level - self.silence_level) * 0.3
             threshold = self.silence_level + margin
             self.result = max(0.001, min(0.1, threshold))
             # Thread-safe UI updates
             from pyside_chat.core.utils.threading_utils import safe_ui_update
-            safe_ui_update(self.instructions, 'setText',
-                           f"Calibration complete!\nSilence: {self.silence_level:.4f}, Speech: {self.speech_level:.4f}\nNew threshold: {self.result:.4f}\n(Setting automatically...)")
+            safe_ui_update(
+                self.instructions,
+                'setText',
+                (
+                    f"Calibration complete!\n"
+                    f"Mic sensitivity: ×{self.mic_sensitivity:.1f}\n"
+                    f"Silence: {self.silence_level:.4f}, "
+                    f"Speech: {self.speech_level:.4f}\n"
+                    f"New threshold: {self.result:.4f}\n"
+                    f"(Setting automatically...)"
+                ),
+            )
             safe_ui_update(self.progress, 'setValue', 100)
             safe_ui_update(self.cancel_button, 'setVisible', False)
             # Auto-close after 1 second
             QTimer.singleShot(1000, self.accept)
         else:
+            from pyside_chat.core.utils.threading_utils import safe_ui_update
             safe_ui_update(self.instructions, 'setText',
                            "Calibration failed. Please try again.")
             safe_ui_update(self.progress, 'setValue', 0)

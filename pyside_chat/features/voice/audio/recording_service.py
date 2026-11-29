@@ -1,5 +1,6 @@
 from pyside_chat.core.shared_imports.pyside_imports import *
 import threading
+import time
 import wave
 from typing import Optional
 
@@ -20,6 +21,9 @@ class RecordingService(QObject):
     audio_level_changed = Signal(float)  # Emitted when audio level changes
     # Emitted when recording stops due to silence detection
     recording_auto_stopped = Signal()
+    # Emitted with (audio_path, speech_detected) after auto-save — preferred
+    # handoff so STT does not depend on shared mutable state timing.
+    recording_take_ready = Signal(str, bool)
     eq_bars_changed = Signal(list)  # NEW: Emit EQ bar array for visualization
 
     def __init__(self):
@@ -31,21 +35,26 @@ class RecordingService(QObject):
         self.frames = []
         self.stream = None
         self.speech_detected = False  # Track if speech was detected
-        self.silence_threshold = 0.005  # Balanced threshold for good sensitivity
-        self.silence_duration = 3.0  # Increased from 2.0 to 3.0 seconds
+        self.silence_threshold = 0.005  # Below this = silence after speech starts
+        self.silence_duration = 2.0
+        self.recording_timeout = 30.0  # Hard max recording length (seconds)
         self.silence_timer = None
         self.last_audio_level = 0.0
+        # Gain applied to RMS level for speech / silence detection (UI "Mic Sensitivity")
+        self.mic_sensitivity = 1.0
 
-        # Improved speech detection parameters
-        # Lower threshold for initial speech detection
-        self.speech_detection_threshold = 0.001
+        # Speech must exceed this to count as "started"
+        # Keep this at/above silence_threshold so ambient hiss cannot
+        # cancel an in-progress silence window (was 0.001 vs 0.005).
+        self.speech_detection_threshold = 0.005
         # Minimum speech duration before considering it valid
         self.min_speech_duration = 0.5
         self.speech_start_time = None
         self.last_speech_time = None
         self.consecutive_silence_frames = 0
-        # Allow more silence frames before stopping
-        self.max_consecutive_silence_frames = 50
+        # ~0.6s at 16kHz / 1024 (~64 frames/sec) — used with silence_duration
+        self.max_consecutive_silence_frames = 40
+        self._recording_started_at = None
 
         try:
             self.audio = pyaudio.PyAudio()
@@ -92,15 +101,19 @@ class RecordingService(QObject):
             self.is_recording = True
             self.frames = []
             self.speech_detected = False  # Reset at start
+            self.audio_file = None
+            self.speech_start_time = None
+            self.last_speech_time = None
+            self.consecutive_silence_frames = 0
+            now = time.time()
+            self._recording_started_at = now
+            # Idle / hard-timeout clock — reset whenever we hear speech
+            self._last_activity_at = now
             self.recording_thread = threading.Thread(
                 target=self._record_audio, name="RecordingThread")
-            # Check if thread is already running (safety check)
-            if not self.recording_thread.is_alive():
-                print(f"[RECORDING] 🧵 Starting recording thread...")
-                self.recording_thread.start()
-                print(f"[RECORDING] ✅ Recording thread started successfully")
-            else:
-                print(f"[RECORDING] ⚠️ Recording thread already running")
+            print(f"[RECORDING] 🧵 Starting recording thread...")
+            self.recording_thread.start()
+            print(f"[RECORDING] ✅ Recording thread started successfully")
             self.recording_started.emit()
             logger.debug("Audio recording started")
         except Exception as e:
@@ -181,93 +194,97 @@ class RecordingService(QObject):
                     except Exception:
                         pass
 
-                    # Improved speech detection logic
+                    now = time.time()
+
+                    # Speech / silence state machine
                     if not speech_started:
-                        # Wait for initial speech detection
-                        if audio_level > self.speech_detection_threshold:
+                        if audio_level >= self.speech_detection_threshold:
                             speech_started = True
                             self.speech_detected = True
-                            self.speech_start_time = time.time()
-                            self.last_speech_time = time.time()
+                            self.speech_start_time = now
+                            self.last_speech_time = now
+                            self._last_activity_at = now
                             silence_start_time = None
                             self.consecutive_silence_frames = 0
-                            print(f"[RECORDING] 🎤 Speech detected, starting recording")
+                            print(
+                                f"[RECORDING] 🎤 Speech detected "
+                                f"(level={audio_level:.4f})"
+                            )
                             logger.debug("Speech detected, starting recording")
-                        else:
-                            # Debug audio levels when not detecting speech
-                            if frame_count % 100 == 0:  # Print every 100 frames to avoid spam
-                                print(f"[RECORDING] 🔍 Audio level: {audio_level:.6f} (threshold: {self.speech_detection_threshold:.6f})")
+                        elif frame_count % 100 == 0:
+                            print(
+                                f"[RECORDING] 🔍 Audio level: {audio_level:.6f} "
+                                f"(need >= {self.speech_detection_threshold:.6f})"
+                            )
                     else:
-                        # Speech has been detected, now monitor for continuation
-                        if audio_level > self.silence_threshold:
-                            # Speech is continuing
-                            self.last_speech_time = time.time()
+                        # Treat anything above silence floor as "still talking"
+                        # so brief dips between words don't start the stop clock
+                        if audio_level >= self.silence_threshold:
+                            self.last_speech_time = now
+                            self._last_activity_at = now
                             silence_start_time = None
                             self.consecutive_silence_frames = 0
-                            # Debug ongoing speech
-                            if frame_count % 200 == 0:  # Print every 200 frames
-                                print(f"[RECORDING] 🎤 Speech continuing, audio level: {audio_level:.6f}")
                         else:
-                            # Potential silence
                             self.consecutive_silence_frames += 1
-
                             if silence_start_time is None:
-                                silence_start_time = time.time()
+                                silence_start_time = now
 
-                            # Check if we should stop recording
-                            silence_duration = time.time() - silence_start_time
-                            speech_duration = time.time() - self.speech_start_time
+                            silence_duration = now - silence_start_time
+                            speech_duration = now - self.speech_start_time
 
-                            # Debug silence detection
-                            if frame_count % 100 == 0:  # Print every 100 frames
-                                print(f"[RECORDING] 🔇 Silence frames: {self.consecutive_silence_frames}, silence duration: {silence_duration:.1f}s")
+                            if frame_count % 100 == 0:
+                                print(
+                                    f"[RECORDING] 🔇 Silence "
+                                    f"frames={self.consecutive_silence_frames}, "
+                                    f"duration={silence_duration:.1f}s / "
+                                    f"need {self.silence_duration:.1f}s"
+                                )
 
-                            # Only stop if:
-                            # 1. We have enough speech (minimum duration)
-                            # 2. Silence has been continuous for the required duration
-                            # 3. We haven't had recent speech activity
-                            if (speech_duration >= self.min_speech_duration and
-                                silence_duration >= self.silence_duration and
-                                    self.consecutive_silence_frames >= 30):  # At least 30 frames of silence
-
-                                print(f"[RECORDING] 🔇 Stopping recording: speech={speech_duration:.1f}s, silence={silence_duration:.1f}s")
-                                logger.debug(
-                                    f"Stopping recording: speech={speech_duration:.1f}s, silence={silence_duration:.1f}s")
-                                
-                                # Save the audio file before emitting the signal
-                                self.is_recording = False
-                                if self.frames and self.speech_detected:
-                                    try:
-                                        audio_folder = os.path.join(os.getcwd(), "User_history", "audio")
-                                        os.makedirs(audio_folder, exist_ok=True)
-                                        import datetime
-                                        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                                        filename = f"voice_input_{timestamp}.wav"
-                                        audio_file_path = os.path.join(audio_folder, filename)
-                                        with wave.open(audio_file_path, 'wb') as wf:
-                                            wf.setnchannels(1)
-                                            wf.setsampwidth(self.audio.get_sample_size(pyaudio.paInt16))
-                                            wf.setframerate(16000)
-                                            wf.writeframes(b''.join(self.frames))
-                                        self.audio_file = audio_file_path
-                                        print(f"[RECORDING] 💾 Audio saved to: {self.audio_file}")
-                                        print(f"[RECORDING] 🎤 Speech detected: {self.speech_detected}")
-                                        logger.debug(f"Audio saved to: {self.audio_file}")
-                                    except Exception as e:
-                                        print(f"[RECORDING] ❌ Error saving audio file: {e}")
-                                        logger.error(f"Error saving audio file: {e}")
-                                
-                                try:
-                                    self.recording_auto_stopped.emit()
-                                except Exception:
-                                    pass
+                            if (
+                                speech_duration >= self.min_speech_duration
+                                and silence_duration >= self.silence_duration
+                            ):
+                                print(
+                                    f"[RECORDING] 🔇 Auto-stop: "
+                                    f"speech={speech_duration:.1f}s, "
+                                    f"silence={silence_duration:.1f}s"
+                                )
+                                self._finalize_auto_stop(reason="silence")
                                 break
 
-                            # Reset silence counter if we detect any speech activity
-                            if audio_level > self.speech_detection_threshold:
-                                silence_start_time = None
-                                self.consecutive_silence_frames = 0
-                                self.last_speech_time = time.time()
+                    # Idle timeout: clock resets on every speech frame so we
+                    # never cut off mid-sentence. Absolute ceiling prevents hangs.
+                    idle_for = now - getattr(
+                        self, "_last_activity_at", self._recording_started_at or now
+                    )
+                    absolute_max = max(120.0, float(self.recording_timeout) * 4.0)
+                    total_for = now - (self._recording_started_at or now)
+
+                    if speech_started and idle_for >= self.recording_timeout:
+                        # Only fires after sustained quiet (same idea as silence
+                        # stop, but uses the Recording Timeout setting as a
+                        # backstop if silence_duration is very long).
+                        print(
+                            f"[RECORDING] ⏱️ Idle timeout "
+                            f"({idle_for:.1f}s since last speech, "
+                            f"limit={self.recording_timeout:.0f}s) — stopping"
+                        )
+                        self._finalize_auto_stop(reason="idle_timeout")
+                        break
+                    if not speech_started and idle_for >= self.recording_timeout:
+                        print(
+                            f"[RECORDING] ⏱️ No speech within "
+                            f"{self.recording_timeout:.0f}s — stopping"
+                        )
+                        self._finalize_auto_stop(reason="listen_timeout")
+                        break
+                    if total_for >= absolute_max:
+                        print(
+                            f"[RECORDING] ⏱️ Absolute max "
+                            f"({absolute_max:.0f}s) — stopping"
+                        )
+                        self._finalize_auto_stop(reason="absolute_timeout")
+                        break
 
                 except Exception as e:
                     logger.error(f"Error reading audio data: {e}")
@@ -277,8 +294,50 @@ class RecordingService(QObject):
             self.recording_error.emit(f"Recording error: {str(e)}")
         finally:
             if self.stream:
-                self.stream.stop_stream()
-                self.stream.close()
+                try:
+                    self.stream.stop_stream()
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+
+    def _finalize_auto_stop(self, reason: str = "silence"):
+        """Save audio (if any) and notify listeners from the recording thread."""
+        self.is_recording = False
+        if self.frames and self.speech_detected:
+            try:
+                audio_folder = os.path.join(os.getcwd(), "User_history", "audio")
+                os.makedirs(audio_folder, exist_ok=True)
+                import datetime
+
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                filename = f"voice_input_{timestamp}.wav"
+                audio_file_path = os.path.join(audio_folder, filename)
+                with wave.open(audio_file_path, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(self.audio.get_sample_size(pyaudio.paInt16))
+                    wf.setframerate(16000)
+                    wf.writeframes(b"".join(self.frames))
+                self.audio_file = audio_file_path
+                # Prevent stop_recording() from writing a duplicate WAV
+                self.frames = []
+                print(f"[RECORDING] 💾 Audio saved ({reason}): {self.audio_file}")
+            except Exception as e:
+                print(f"[RECORDING] ❌ Error saving audio file: {e}")
+                logger.error(f"Error saving audio file: {e}")
+        try:
+            path = self.audio_file or ""
+            speech = bool(self.speech_detected and path)
+            print(
+                f"[RECORDING] 📣 take_ready path={path!r} speech={speech}"
+            )
+            self.recording_take_ready.emit(path, speech)
+            self.recording_auto_stopped.emit()
+            # Keep UI state in sync (voice controls listen to recording_stopped)
+            self.recording_stopped.emit()
+        except Exception as e:
+            print(f"[RECORDING] ❌ Error emitting stop signals: {e}")
+            logger.error(f"Error emitting stop signals: {e}")
 
     def _calculate_audio_level(self, audio_data: bytes) -> float:
         try:
@@ -289,7 +348,9 @@ class RecordingService(QObject):
                 rms = math.sqrt(
                     sum(sample * sample for sample in samples) / len(samples))
                 normalized_rms = rms / 32768.0
-                return normalized_rms
+                # Apply mic sensitivity gain (clamped so UI meters stay 0..1)
+                gain = float(getattr(self, "mic_sensitivity", 1.0) or 1.0)
+                return min(1.0, max(0.0, normalized_rms * gain))
             return 0.0
         except Exception as e:
             logger.error(f"Error calculating audio level: {e}")
@@ -316,17 +377,42 @@ class RecordingService(QObject):
             self.silence_threshold = 0.0
         logger.debug(f"Audio gate {'enabled' if enabled else 'disabled'}")
 
-    def set_speech_detection_parameters(self, silence_duration: float = 3.0,
-                                        silence_threshold: float = 0.005,
-                                        min_speech_duration: float = 0.5):
+    def set_speech_detection_parameters(
+        self,
+        silence_duration: float = 2.0,
+        silence_threshold: float = 0.005,
+        min_speech_duration: float = 0.5,
+        recording_timeout: float = 30.0,
+        speech_detection_threshold: float = None,
+        mic_sensitivity: float = 1.0,
+    ):
         """Configure speech detection parameters for better user experience"""
-        self.silence_duration = max(1.0, silence_duration)  # Minimum 1 second
-        self.silence_threshold = max(
-            0.001, silence_threshold)  # Minimum threshold
-        self.min_speech_duration = max(
-            0.2, min_speech_duration)  # Minimum 0.2 seconds
-        logger.debug(f"Speech detection parameters updated: silence_duration={self.silence_duration}s, "
-                     f"silence_threshold={self.silence_threshold}, min_speech_duration={self.min_speech_duration}s")
+        self.silence_duration = max(0.5, float(silence_duration))
+        self.silence_threshold = max(0.001, float(silence_threshold))
+        # Speech start must be at least as high as silence floor, otherwise
+        # ambient noise can cancel silence forever.
+        if speech_detection_threshold is None:
+            self.speech_detection_threshold = self.silence_threshold
+        else:
+            self.speech_detection_threshold = max(
+                self.silence_threshold, float(speech_detection_threshold)
+            )
+        self.min_speech_duration = max(0.2, float(min_speech_duration))
+        self.recording_timeout = max(3.0, float(recording_timeout))
+        self.mic_sensitivity = max(0.5, min(3.0, float(mic_sensitivity)))
+        # Derive frame count from duration (~64 frames/sec at 16k/1024)
+        self.max_consecutive_silence_frames = max(
+            20, int(self.silence_duration * 64 * 0.5)
+        )
+        logger.debug(
+            f"Speech detection parameters updated: "
+            f"silence_duration={self.silence_duration}s, "
+            f"silence_threshold={self.silence_threshold}, "
+            f"speech_detection_threshold={self.speech_detection_threshold}, "
+            f"min_speech_duration={self.min_speech_duration}s, "
+            f"recording_timeout={self.recording_timeout}s, "
+            f"mic_sensitivity={self.mic_sensitivity}"
+        )
 
     def get_speech_detection_parameters(self) -> dict:
         """Get current speech detection parameters"""
@@ -334,7 +420,9 @@ class RecordingService(QObject):
             'silence_duration': self.silence_duration,
             'silence_threshold': self.silence_threshold,
             'min_speech_duration': self.min_speech_duration,
-            'speech_detection_threshold': self.speech_detection_threshold
+            'speech_detection_threshold': self.speech_detection_threshold,
+            'mic_sensitivity': self.mic_sensitivity,
+            'recording_timeout': self.recording_timeout,
         }
 
     def cleanup(self):
@@ -347,6 +435,12 @@ class RecordingService(QObject):
             logger.error(f"Error cleaning up PyAudio: {e}")
 
     def stop_recording(self) -> Optional[tuple]:
+        # Already finalized by auto-stop — return that take
+        if not self.is_recording and self.audio_file:
+            print(
+                f"[RECORDING] 📁 Returning auto-saved take: {self.audio_file}"
+            )
+            return (self.audio_file, bool(self.speech_detected))
         if not self.is_recording and not self.frames:
             logger.warning("No recording in progress")
             return None
@@ -356,14 +450,20 @@ class RecordingService(QObject):
                 self.is_recording = False
                 if self.recording_thread and self.recording_thread.is_alive():
                     self.recording_thread.join(timeout=2.0)
-            self.recording_stopped.emit()
             if not self.frames:
+                # Auto-stop may have saved and cleared frames while we joined
+                if self.audio_file:
+                    self.recording_stopped.emit()
+                    return (self.audio_file, bool(self.speech_detected))
                 print(f"[RECORDING] ⚠️ No audio frames recorded")
                 logger.warning("No audio frames recorded")
+                self.recording_stopped.emit()
                 return None
             if not self.speech_detected:
                 print(f"[RECORDING] 🔇 No speech detected, not saving audio file")
                 logger.info("No speech detected, not saving audio file.")
+                self.frames = []
+                self.recording_stopped.emit()
                 return (None, False)
             audio_folder = os.path.join(os.getcwd(), "User_history", "audio")
             os.makedirs(audio_folder, exist_ok=True)
@@ -377,9 +477,11 @@ class RecordingService(QObject):
                 wf.setframerate(16000)
                 wf.writeframes(b''.join(self.frames))
             self.audio_file = audio_file_path
+            self.frames = []
             print(f"[RECORDING] 💾 Audio saved to: {self.audio_file}")
             print(f"[RECORDING] 🎤 Speech detected: {self.speech_detected}")
             logger.debug(f"Audio saved to: {self.audio_file}")
+            self.recording_stopped.emit()
             return (self.audio_file, self.speech_detected)
         except Exception as e:
             if self.is_recording:

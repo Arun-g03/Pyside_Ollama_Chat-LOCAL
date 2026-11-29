@@ -474,8 +474,25 @@ class EventBus:
             if self.lifecycle_manager:
                 self.lifecycle_manager.set_ollama_error_shown(False)
 
-            # Get context messages for the request
-            context_messages = self.chat_controller.conversation_service.get_context_messages()
+            # Raw history, then inject active personality system prompt
+            raw_context = self.chat_controller.conversation_service.get_context_messages()
+            is_new = self.chat_controller._detect_new_conversation(raw_context)
+            context_messages = self.chat_controller._build_context(
+                raw_context, is_new
+            )
+            try:
+                has_personality = any(
+                    m.get("role") == "system"
+                    and "filesystem tools" not in (m.get("content") or "").lower()
+                    for m in context_messages
+                )
+                logger.debug(
+                    f"[ID:PERSONALITY001] Context built: "
+                    f"{len(context_messages)} msgs, "
+                    f"personality_system={has_personality}"
+                )
+            except Exception:
+                pass
 
             # Handle model selection (especially for "Auto" model)
             chosen_model = self.chat_controller._select_model(

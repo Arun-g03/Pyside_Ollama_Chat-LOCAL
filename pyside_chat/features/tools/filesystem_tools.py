@@ -1,9 +1,9 @@
 """
 Sandboxed filesystem tools for Ollama tool calling.
 
-Gives the model list/search/read access under configured roots so it can
-gather local context. Not a full MCP host — same capability as a filesystem
-MCP server, implemented natively for reliability on Windows.
+Gives the model list/search/read/write access under configured roots so it can
+gather local context and create or update text files. Not a full MCP host —
+same capability as a filesystem MCP server, implemented natively for Windows.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 # Default caps
 DEFAULT_MAX_FILE_BYTES = 100_000
+DEFAULT_MAX_WRITE_BYTES = 200_000
 DEFAULT_MAX_SEARCH_RESULTS = 50
 DEFAULT_MAX_LIST_ENTRIES = 200
 TEXT_SAMPLE_BYTES = 2048
@@ -33,9 +34,9 @@ def get_filesystem_tool_definitions() -> List[Dict[str, Any]]:
                 "name": "list_directory",
                 "description": (
                     "List files and folders at a path under the allowed roots. "
-                    "First orientation step only — follow with search_files "
-                    "and read_file on README or overview docs before answering."
+                    "Use when the user asks about local folders or project layout."
                 ),
+
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -62,10 +63,10 @@ def get_filesystem_tool_definitions() -> List[Dict[str, Any]]:
                 "name": "search_files",
                 "description": (
                     "Search for files by name glob (e.g. '*.py', '*config*', "
-                    "'README*', '*OVERVIEW*', '*ARCHITECTURE*') and/or by text "
-                    "content under allowed roots. Use after listing to find "
-                    "overview, architecture, and setup docs to read."
+                    "'README*') and/or by text content under allowed roots. "
+                    "Use when looking for specific files or content."
                 ),
+
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -91,11 +92,10 @@ def get_filesystem_tool_definitions() -> List[Dict[str, Any]]:
             "function": {
                 "name": "read_file",
                 "description": (
-                    "Read a text file under the allowed roots. Required before "
-                    "answering what a project or platform is about — do not "
-                    "conclude from directory or file names alone. "
+                    "Read a text file under the allowed roots. "
                     "For large files, use start_line/max_lines to read a slice."
                 ),
+
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -110,6 +110,64 @@ def get_filesystem_tool_definitions() -> List[Dict[str, Any]]:
                         "max_lines": {
                             "type": "integer",
                             "description": "Maximum number of lines to return (default 400).",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": (
+                    "Create a new text file or overwrite an existing one under "
+                    "the allowed roots. Use when the user asks to create, save, "
+                    "or update a local file. Parent folders are created as needed."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": (
+                                "File path relative to an allowed root, "
+                                "or absolute inside a root."
+                            ),
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Full text content to write (UTF-8).",
+                        },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": (
+                                "If false, fail when the file already exists "
+                                "(default true)."
+                            ),
+                        },
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_directory",
+                "description": (
+                    "Create a directory (and parents) under the allowed roots. "
+                    "Use when the user asks to make a folder."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": (
+                                "Directory path relative to an allowed root, "
+                                "or absolute inside a root."
+                            ),
                         },
                     },
                     "required": ["path"],
@@ -136,6 +194,7 @@ class FilesystemToolService:
             roots = [os.getcwd()]
         self.allowed_roots = [self._normalize_root(r) for r in roots]
         self.max_file_bytes = max(1024, int(max_file_bytes))
+        self.max_write_bytes = DEFAULT_MAX_WRITE_BYTES
         self.max_search_results = max(1, int(max_search_results))
         self.max_list_entries = max(1, int(max_list_entries))
         # callback(tool_name, path, suggested_root) -> ToolPermissionRequest | None
@@ -237,6 +296,18 @@ class FilesystemToolService:
                     int(arguments.get("start_line") or 1),
                     int(arguments.get("max_lines") or 400),
                 )
+            if name == "write_file":
+                return self._write_file(
+                    arguments.get("path", ""),
+                    arguments.get("content", ""),
+                    overwrite=bool(
+                        arguments["overwrite"]
+                        if "overwrite" in arguments
+                        else True
+                    ),
+                )
+            if name == "create_directory":
+                return self._create_directory(arguments.get("path", ""))
             return json.dumps({"error": f"Unknown tool: {name}"})
         except Exception as e:
             logger.warning("[ID:FS_TOOLS] Tool '%s' failed: %s", name, e)
@@ -377,6 +448,96 @@ class FilesystemToolService:
             "total_lines_seen": total_lines,
             "truncated": len(lines_out) >= max_lines,
             "content": "\n".join(lines_out),
+        }, indent=2)
+
+    def _write_file(self, path: str, content: Any, overwrite: bool = True) -> str:
+        if not path:
+            return json.dumps({"error": "path is required"})
+        if content is None:
+            content = ""
+        if not isinstance(content, str):
+            content = str(content)
+
+        encoded = content.encode("utf-8")
+        if len(encoded) > self.max_write_bytes:
+            return json.dumps({
+                "error": (
+                    f"Content too large ({len(encoded)} bytes). "
+                    f"Max write size is {self.max_write_bytes} bytes."
+                ),
+            })
+        if "\x00" in content:
+            return json.dumps({"error": "Refusing to write binary/null content."})
+
+        file_path = self._resolve_path(path)
+        if file_path.exists() and file_path.is_dir():
+            return json.dumps({
+                "error": f"Path is a directory, not a file: {self._display_path(file_path)}"
+            })
+        created = not file_path.exists()
+        if file_path.exists() and not overwrite:
+            return json.dumps({
+                "error": f"File already exists (overwrite=false): {self._display_path(file_path)}"
+            })
+
+        parent = file_path.parent
+        # Ensure parent is inside sandbox before creating folders
+        parent_resolved = self._resolve_path(str(parent))
+        parent_resolved.mkdir(parents=True, exist_ok=True)
+
+        # Re-check final path after parents exist (handles symlink edge cases)
+        file_path = self._resolve_path(str(file_path))
+        if not self._is_allowed(file_path):
+            return json.dumps({"error": "Write path left the allowed roots."})
+
+        with open(file_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+
+        size = file_path.stat().st_size
+        logger.info(
+            "[ID:FS_TOOLS] write_file %s (%s, %s bytes)",
+            file_path,
+            "created" if created else "overwrote",
+            size,
+        )
+        return json.dumps({
+            "ok": True,
+            "path": self._display_path(file_path),
+            "created": created,
+            "overwrote": not created,
+            "bytes_written": size,
+        }, indent=2)
+
+    def _create_directory(self, path: str) -> str:
+        if not path:
+            return json.dumps({"error": "path is required"})
+        directory = self._resolve_path(path)
+        if directory.exists():
+            if directory.is_dir():
+                return json.dumps({
+                    "ok": True,
+                    "path": self._display_path(directory),
+                    "created": False,
+                    "message": "Directory already exists",
+                }, indent=2)
+            return json.dumps({
+                "error": f"Path exists and is a file: {self._display_path(directory)}"
+            })
+
+        # Resolve via parent first so permission prompts use a real folder
+        parent = directory.parent
+        if not parent.exists():
+            self._resolve_path(str(parent))
+        directory = self._resolve_path(str(directory))
+        if not self._is_allowed(directory):
+            return json.dumps({"error": "Directory path left the allowed roots."})
+
+        directory.mkdir(parents=True, exist_ok=True)
+        logger.info("[ID:FS_TOOLS] create_directory %s", directory)
+        return json.dumps({
+            "ok": True,
+            "path": self._display_path(directory),
+            "created": True,
         }, indent=2)
 
     def _content_match_snippet(self, file_path: Path, query: str) -> Optional[str]:

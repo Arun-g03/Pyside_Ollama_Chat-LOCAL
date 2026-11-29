@@ -744,6 +744,105 @@ class ChatDisplay(QWidget):
             self.loading_widget.setVisible(False)
             logger.debug("Loading animation stopped")
 
+    def _ensure_voice_loading_overlay(self):
+        """Create a centered overlay on the scroll viewport (lazy)."""
+        if getattr(self, "_voice_loading_overlay", None) is not None:
+            return
+
+        from pyside_chat.ui.animations.loading_wave_widget import LoadingWaveWidget
+
+        viewport = self.scroll_area.viewport()
+        overlay = QWidget(viewport)
+        overlay.setObjectName("voiceLoadingOverlay")
+        overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        overlay.setStyleSheet("""
+            QWidget#voiceLoadingOverlay {
+                background-color: rgba(30, 30, 30, 200);
+            }
+            QLabel#voiceLoadingLabel {
+                color: #e0e0e0;
+                font-size: 14px;
+                background: transparent;
+            }
+        """)
+
+        layout = QVBoxLayout(overlay)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        wave = LoadingWaveWidget(
+            overlay,
+            num_dots=4,
+            dot_size=12,
+            spacing=16,
+            animation_speed=1.4,
+            wave_amplitude=0.55,
+            wave_frequency=2.2,
+        )
+        wave.set_dot_color(QColor(0, 120, 212))
+        wave.setMinimumSize(wave._calculate_minimum_size())
+
+        label = QLabel("Loading voice…")
+        label.setObjectName("voiceLoadingLabel")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        layout.addWidget(wave, 0, Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(label, 0, Qt.AlignmentFlag.AlignCenter)
+
+        overlay.hide()
+        self._voice_loading_overlay = overlay
+        self._voice_loading_wave = wave
+        self._voice_loading_label = label
+
+        # Keep overlay sized to the viewport
+        viewport.installEventFilter(self)
+
+    def show_voice_loading(self, message: str = "Loading voice…"):
+        """Show a centered throbber while lazy voice services initialize."""
+        self._ensure_voice_loading_overlay()
+        self._voice_loading_label.setText(message or "Loading voice…")
+        self._layout_voice_loading_overlay()
+        self._voice_loading_overlay.show()
+        self._voice_loading_overlay.raise_()
+        self._voice_loading_wave.start_animation()
+        logger.debug("Voice loading overlay shown")
+
+    def hide_voice_loading(self):
+        """Hide the voice loading overlay."""
+        overlay = getattr(self, "_voice_loading_overlay", None)
+        if overlay is None:
+            return
+        wave = getattr(self, "_voice_loading_wave", None)
+        if wave is not None:
+            wave.stop_animation()
+        overlay.hide()
+        logger.debug("Voice loading overlay hidden")
+
+    def is_voice_loading_visible(self) -> bool:
+        overlay = getattr(self, "_voice_loading_overlay", None)
+        return bool(overlay and overlay.isVisible())
+
+    def _layout_voice_loading_overlay(self):
+        overlay = getattr(self, "_voice_loading_overlay", None)
+        if overlay is None:
+            return
+        viewport = self.scroll_area.viewport()
+        overlay.setGeometry(viewport.rect())
+
+    def eventFilter(self, obj, event):
+        viewport = (
+            self.scroll_area.viewport()
+            if getattr(self, "scroll_area", None) is not None
+            else None
+        )
+        if (
+            obj is viewport
+            and event.type() == QEvent.Type.Resize
+            and getattr(self, "_voice_loading_overlay", None) is not None
+        ):
+            self._layout_voice_loading_overlay()
+        return super().eventFilter(obj, event)
+
     # ============================================================================
     # UI EVENTS AND INTERACTIONS
     # ============================================================================

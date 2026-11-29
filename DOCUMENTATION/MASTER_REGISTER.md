@@ -2,7 +2,7 @@
 
 Living backlog for the whole platform. Add rows as we discover work; do not try to fill every area up front.
 
-**Last updated:** 2026-11-28 (REG-016 Done)
+**Last updated:** 2026-11-29 (REG-020 Done)
 
 ---
 
@@ -55,6 +55,10 @@ Living backlog for the whole platform. Add rows as we discover work; do not try 
 | REG-016 | Feature | P1 | Tools/MCP | Done | Deeper filesystem investigation (evidence before answer) | Evidence-first tools hint; max_rounds 16; soft nudge if finishing after list/search without read_file; sharper tool schemas; investigating progress text. | 2026-11-28 | 2026-11-28 |
 | REG-010 | Security | P3 | Personality | Backlog | Confirm GitHub unreachable objects / PR tips purged | After history rewrite; optional Support request if public exposure matters. | 2026-11-28 | |
 | REG-011 | Debt | P1 | Startup | Doing | Lazy / on-demand load non-essential startup work | Slice 1 done: VoiceService deferred; SemanticSearch deferred; Model/Personality/Memory tabs lazy; EQ widgets lazy; non-chat thread pools deferred. Still open: lighter personality profile load, dep-check ML imports, crash-timer timing. | 2026-11-28 | |
+| REG-017 | UX | P1 | Voice | Done | Throbber when switching to voice mode (lazy init) | Centered LoadingWave overlay on chat viewport; VoiceService warmed on background thread so dots keep animating; adopt QObjects to UI thread after warmup; hide on Ready/Error; lock mode combo while loading. | 2026-11-29 | 2026-11-29 |
+| REG-018 | Feature | P1 | Voice | Done | Wire ui.visualizers into voice-mode EQ host | Fixed scroll-area swap; layered waveform stacks (net/gradient/blue); dispatch set_eq_bars / set_eq_sections / set_band_radii by mode. | 2026-11-29 | 2026-11-29 |
+| REG-019 | Feature | P1 | Voice | Done | OpenVoice V1 optional TTS with emotion styles | Local MIT OpenVoice backend; emotion dropdown incl. dynamic (per-sentence VADER+cues); Coqui remains default; checkpoints auto-download on first speak. | 2026-11-29 | 2026-11-29 |
+| REG-020 | Fix | P1 | Voice | Done | Speech detection silence / settings bugs | Fixed silence cancel by ambient noise (speech threshold < silence floor); apply settings to RecordingService; emit recording_stopped on auto-stop; add recording timeout. | 2026-11-29 | 2026-11-29 |
 
 ---
 
@@ -80,3 +84,7 @@ Quick notes before they become rows:
 | 2026-11-28 | REG-014: fix fragged/doubled streaming text from duplicate signal connections. |
 | 2026-11-28 | REG-015: assistant bubbles render real Markdown (headers/lists/code). |
 | 2026-11-28 | REG-016: deeper filesystem investigation — evidence-first loop + soft read nudge. |
+| 2026-11-29 | REG-017: voice-mode switch shows loading throbber during lazy VoiceService init. |
+| 2026-11-29 | REG-018: voice-mode EQ uses ui.visualizers widgets + waveform stacks. |
+| 2026-11-29 | REG-019: OpenVoice V1 optional TTS backend with emotion/style control. |
+| 2026-11-29 | REG-020: fix voice speech-detection silence logic + wire recording settings. |
